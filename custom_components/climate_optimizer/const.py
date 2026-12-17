@@ -52,6 +52,16 @@ FAN_LIMIT_OPTION_KEYS = frozenset(
 CONF_ROOM_SENSOR_STALE_MINUTES = "room_sensor_stale_minutes"
 CONF_ROOM_SENSOR_STUCK_HOURS = "room_sensor_stuck_hours"
 CONF_OUTDOOR_TEMP_SENSOR = "outdoor_temp_sensor"
+# Optional binary_sensor that is on while the outdoor coil defrosts. Without
+# it, a sustained "drying" hvac_action in heat mode is treated as defrost.
+CONF_DEFROST_SENSOR = "defrost_sensor"
+
+# Outdoor temperatures beyond which a cycle that reaches target eases off
+# (small offset, lowest fan) instead of stopping. Needs an outdoor sensor.
+CONF_EASE_OFF_HEAT_BELOW_OUTDOOR = "ease_off_heat_below_outdoor"
+CONF_EASE_OFF_COOL_ABOVE_OUTDOOR = "ease_off_cool_above_outdoor"
+DEFAULT_EASE_OFF_HEAT_BELOW_OUTDOOR = 40.0
+DEFAULT_EASE_OFF_COOL_ABOVE_OUTDOOR = 90.0
 CONF_EMERGENCY_ENABLE = "emergency_enable"
 CONF_EMERGENCY_HEAT_BELOW_OUTDOOR = "emergency_heat_below_outdoor"
 CONF_EMERGENCY_COOL_ABOVE_OUTDOOR = "emergency_cool_above_outdoor"
