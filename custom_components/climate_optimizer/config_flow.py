@@ -14,6 +14,11 @@ from homeassistant.helpers import selector
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_EASE_OFF_COOL_ABOVE_OUTDOOR,
+    CONF_EASE_OFF_HEAT_BELOW_OUTDOOR,
+    DEFAULT_EASE_OFF_COOL_ABOVE_OUTDOOR,
+    DEFAULT_EASE_OFF_HEAT_BELOW_OUTDOOR,
+    CONF_DEFROST_SENSOR,
     CONF_AREA_ID,
     CONF_COOL_TARGET,
     CONF_DEADBAND,
@@ -241,6 +246,24 @@ def _emergency_fields(
         ): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="sensor", device_class="temperature")
         ),
+        vol.Optional(
+            CONF_DEFROST_SENSOR,
+            description={"suggested_value": current.get(CONF_DEFROST_SENSOR)},
+        ): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="binary_sensor")
+        ),
+        vol.Required(
+            CONF_EASE_OFF_HEAT_BELOW_OUTDOOR,
+            default=current.get(
+                CONF_EASE_OFF_HEAT_BELOW_OUTDOOR, DEFAULT_EASE_OFF_HEAT_BELOW_OUTDOOR
+            ),
+        ): vol.Coerce(float),
+        vol.Required(
+            CONF_EASE_OFF_COOL_ABOVE_OUTDOOR,
+            default=current.get(
+                CONF_EASE_OFF_COOL_ABOVE_OUTDOOR, DEFAULT_EASE_OFF_COOL_ABOVE_OUTDOOR
+            ),
+        ): vol.Coerce(float),
         vol.Required(
             CONF_EMERGENCY_HEAT_BELOW_OUTDOOR,
             default=current.get(
@@ -426,7 +449,7 @@ class ClimateOptimizerOptionsFlow(config_entries.OptionsFlow):
 
         if user_input is not None:
             merged = _merge_form_values(
-                current, user_input, optional_keys=(CONF_OUTDOOR_TEMP_SENSOR,)
+                current, user_input, optional_keys=(CONF_OUTDOOR_TEMP_SENSOR, CONF_DEFROST_SENSOR)
             )
             return self.async_create_entry(title="", data=merged)
 

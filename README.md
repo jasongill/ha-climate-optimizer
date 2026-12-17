@@ -4,6 +4,22 @@ A Home Assistant custom integration that wraps a "dumb" climate device (such as 
 
 Each virtual climate device pairs one room sensor with one downstream climate entity and runs its own control loop, so you can get tight room-level behavior out of equipment that would otherwise let temperature drift or idle its indoor fan 24/7.
 
+## v0.12.0 — defrost awareness and ease-off in extreme weather
+
+- **Defrost awareness.** During a heat pump defrost and the indoor-coil recovery
+  after it, the controller holds the setpoint and fan instead of escalating. It
+  makes no marginal stop decision, pauses recovery compensation, and keeps the
+  window out of thermal learning and the unit-sensor bias. Afterwards the fan
+  runs one tier higher for 10 minutes. Pick each unit's defrost binary sensor in
+  **Advanced options**; without one, a sustained `drying` action in heat mode is
+  used.
+- **Ease off instead of stopping.** Below the per-unit ease-off heat threshold
+  (default 40°F outdoor) or above the cool threshold (default 90°F), a cycle
+  that reaches target lowers its setpoint offset to 1°F and drops to the lowest
+  fan tier instead of switching off. It still stops 0.5°F past target, or after
+  10 minutes at 0.3°F past. Needs an outdoor sensor.
+- New `defrost` and `ease_off_*` attributes and status text show both features.
+
 ## v0.9.3 — temperature controls match the selected mode
 
 - Cool mode shows a single cooling setpoint (blue), and heat mode shows a single
@@ -62,9 +78,31 @@ Downstream commands are de-duplicated — the integration only resends mode/setp
 
 Remote room sensors react more slowly than air at a wall-mounted mini split. The integration keeps a de-duplicated 20-minute sample buffer, filters the three most recent readings with a median, and fits a temperature slope over the last 10 minutes. A five-minute projection allows cooling or heating to stop before sensor lag carries the room through the target.
 
-The configured downstream offset is the maximum base offset. Within 1°F of target, the controller uses at most a 2°F offset; from 1–3°F error it interpolates smoothly toward the configured maximum. Fan mode continues to follow the configured tiers, but the controller never automatically boosts past the natural tier.
+The configured downstream offset is the maximum base offset. Within 1°F of target, the controller uses at most a 2°F offset; from 1–3°F error it interpolates smoothly toward the configured maximum. Fan mode continues to follow the configured tiers. The only automatic step past the natural tier is a 10-minute, one-tier bump after a heat pump defrost (see below).
 
 The mini split's own temperature bias is retained as a diagnostic attribute but does not increase demand. This avoids extreme commands when a wall-unit sensor is stale or reads in the cold/warm discharge plume.
+
+### Ease off instead of stopping in extreme weather
+
+When the outdoor temperature is below the **ease-off heat threshold** (default 40°F) or above the **ease-off cool threshold** (default 90°F), a unit needs long runs just to hold target. Stopping at target then only starts a sawtooth: the room can fall most of a degree within 10 minutes of every stop. So when a cycle reaches target in that weather, the controller eases off instead of stopping: it cuts the setpoint offset to 1°F and drops to the lowest fan tier. If the room falls back below target, normal demand resumes.
+
+The cycle still ends if the room gets 0.5°F past target, or stays 0.3°F past it for 10 minutes. The thresholds are set per unit under **Advanced options** and are compared against that unit's outdoor sensor. Without an outdoor sensor, cycles always stop at target. Set the heat threshold very low, or the cool threshold very high, to disable either side.
+
+The defaults are conservative starting points: in winter testing, heat duty passed about 70% somewhere between roughly 40°F and 50°F outdoor depending on the unit, while some units never needed long runs. The cool default rests on thinner summer data. Outdoor sensors mounted on or near the unit often read hot, so set thresholds in your sensor's own terms. Per-unit values may suit better.
+
+### Defrost awareness
+
+In heat mode the outdoor coil periodically defrosts. During it the indoor fan stops and the indoor coil runs cold, so the room falls, and the unit's own sensor plunges, for reasons the controller cannot fix. In cold, damp weather this can happen every hour or two, and each one can cut heat for 15–20 minutes, including the time the coil takes to warm back up.
+
+The controller treats defrost and the coil recovery after it as one window. During that window it:
+
+- keeps the pre-defrost setpoint and fan instead of escalating as the room drops;
+- makes no stop decision;
+- pauses recovery compensation without discarding it;
+- keeps the window's readings out of thermal learning and the unit-sensor bias;
+- ignores the unit's reading in the indoor emergency guard.
+
+The window starts when the optional **defrost binary sensor** turns on. Without one, it starts when the unit reports a `drying` action in heat mode for at least 60 seconds; brief flashes at normal starts are ignored. It ends when the unit reports `heating` again and its own reading is back within 2°F of the pre-defrost value, or 15 minutes after the defrost itself ends, whichever comes first. The fan then runs one tier higher for 10 minutes to restore the lost heat, still subject to any temporary fan limit.
 
 ### Continuous learning
 
@@ -88,6 +126,7 @@ Control estimates and diagnostics are exposed as entity attributes:
 | `downstream_sensor_stale` | True when the minisplit sensor has frozen |
 | `downstream_sensor_age_s` | Seconds since the minisplit sensor last reported a new value |
 | `recent_heat_starts` / `recent_cool_starts` | Recent cycle start timestamps for diagnostics |
+| `defrost` | Defrost window `phase` (`defrost`, `recovery` or none), detection `source`, `count_since_restart`, `last_started`, `last_ended`, `fan_boost_active` |
 
 ## Configuration
 

@@ -415,6 +415,18 @@ class RecoveryCompensator:
         self._baseline = 0.0
         self._boosted = False
 
+    def hold(self, now: datetime, reason: str) -> float:
+        """Freeze the accumulator through a pause such as a defrost.
+
+        Elapsed time and the progress baseline shift forward, so the pause
+        neither counts toward a boost nor reads as a gap that resets state.
+        """
+        if self._last is not None and self._since is not None and now > self._last:
+            self._since += now - self._last
+            self._last = now
+        self.reason = reason
+        return self.applied
+
     def update(
         self,
         now: datetime,
@@ -478,3 +490,226 @@ class RecoveryCompensator:
             self.reason = "observing room progress"
         self.applied = self.offset * min(1.0, error / 0.5)
         return self.applied
+
+
+DEFROST_ACTION = "drying"
+DEFROST_DEBOUNCE = timedelta(seconds=60)
+DEFROST_MAX = timedelta(minutes=20)
+DEFROST_RECOVERY_MAX = timedelta(minutes=15)
+DEFROST_RECOVERY_MIN = timedelta(minutes=2)
+DEFROST_RECOVERY_TOLERANCE = 2.0
+DEFROST_FAN_BOOST = timedelta(minutes=10)
+
+
+class DefrostTracker:
+    """Track a heat pump defrost and the indoor-coil recovery after it.
+
+    In reverse cycle the indoor coil goes cold and the indoor fan stops, so the
+    room falls and the unit's own sensor plunges for reasons control cannot
+    fix. The window covers the defrost itself and the recovery after it: it
+    ends once the unit reports heating again and its own reading is back near
+    the last steady value, or after a fixed cap. A dedicated binary sensor is
+    authoritative when configured. Without one, a sustained ``drying`` action
+    in heat mode counts (Aux/Midea firmware reports defrost that way); it is
+    debounced because the same action flashes for a second at normal starts.
+    """
+
+    def __init__(self) -> None:
+        self.phase: str | None = None
+        self.count = 0
+        self.last_started: datetime | None = None
+        self.last_ended: datetime | None = None
+        self.source: str | None = None
+        self._drying_since: datetime | None = None
+        self._recovery_since: datetime | None = None
+        self._steady_unit_temp: float | None = None
+        self._boost_until: datetime | None = None
+        # Set when a defrost signal outlives DEFROST_MAX (a stuck sensor or an
+        # action that never returns to heating); ignored until it clears.
+        self._ignore_signal = False
+
+    @property
+    def active(self) -> bool:
+        """Return whether control should hold through defrost or recovery."""
+        return self.phase is not None
+
+    def fan_boost(self, now: datetime) -> bool:
+        """Return whether the post-recovery fan bump is still running."""
+        return self._boost_until is not None and now < self._boost_until
+
+    def reset(self) -> None:
+        """Forget an in-progress window, e.g. when heating stops."""
+        self.phase = None
+        self._drying_since = None
+        self._recovery_since = None
+        self._boost_until = None
+        self._ignore_signal = False
+
+    def update(
+        self,
+        now: datetime,
+        *,
+        heating: bool,
+        sensor_on: bool | None,
+        hvac_action: str | None,
+        unit_temp: float | None,
+    ) -> bool:
+        """Consume one observation and return whether the window is active."""
+        if not heating:
+            self.reset()
+            return False
+
+        if sensor_on is not None:
+            defrosting, source = sensor_on, "sensor"
+            self._drying_since = None
+        else:
+            source = "hvac_action"
+            if hvac_action == DEFROST_ACTION:
+                if self._drying_since is None:
+                    self._drying_since = now
+            else:
+                # The debounce needs continuous drying; a start-up flash
+                # followed by idle must not age into a defrost.
+                self._drying_since = None
+            # Firmware alternates drying and idle during a defrost: once the
+            # debounce confirms it, anything short of heating continues it.
+            debounced = (
+                self._drying_since is not None
+                and now - self._drying_since >= DEFROST_DEBOUNCE
+            )
+            defrosting = debounced or (
+                self.phase == "defrost" and hvac_action != "heating"
+            )
+
+        if not defrosting:
+            self._ignore_signal = False
+        elif self._ignore_signal:
+            defrosting = False
+        elif (
+            self.phase == "defrost"
+            and self.last_started is not None
+            and now - self.last_started >= DEFROST_MAX
+        ):
+            # Real defrosts last 10-12 minutes. A longer one is a stuck
+            # signal, and holding commands on it would be unbounded.
+            self._ignore_signal = True
+            defrosting = False
+
+        if defrosting:
+            if self.phase != "defrost":
+                if self.phase is None:
+                    self.count += 1
+                    self.last_started = now
+                self.phase = "defrost"
+                self.source = source
+                self._boost_until = None
+            self._recovery_since = None
+            return True
+
+        if self.phase == "defrost":
+            self.phase = "recovery"
+            self._recovery_since = now
+
+        if self.phase == "recovery":
+            assert self._recovery_since is not None
+            elapsed = now - self._recovery_since
+            recovered = (
+                hvac_action in (None, "heating")
+                and elapsed >= DEFROST_RECOVERY_MIN
+                and (
+                    unit_temp is None
+                    or self._steady_unit_temp is None
+                    or unit_temp >= self._steady_unit_temp - DEFROST_RECOVERY_TOLERANCE
+                )
+            )
+            if recovered or elapsed >= DEFROST_RECOVERY_MAX:
+                self.phase = None
+                self._recovery_since = None
+                self.last_ended = now
+                self._boost_until = now + DEFROST_FAN_BOOST
+            return self.phase is not None
+
+        if hvac_action == "heating" and unit_temp is not None:
+            self._steady_unit_temp = unit_temp
+        return False
+
+    def as_dict(self, now: datetime) -> dict[str, Any]:
+        """Return diagnostics for entity attributes."""
+        return {
+            "phase": self.phase,
+            "source": self.source,
+            "count_since_restart": self.count,
+            "last_started": self.last_started.isoformat()
+            if self.last_started
+            else None,
+            "last_ended": self.last_ended.isoformat() if self.last_ended else None,
+            "fan_boost_active": self.fan_boost(now),
+        }
+
+
+EASE_OFF_OFFSET = 1.0
+EASE_OFF_SOFT_OVERSHOOT = 0.3
+EASE_OFF_HARD_OVERSHOOT = 0.5
+EASE_OFF_SOFT_HOLD = timedelta(minutes=10)
+
+
+def ease_off_eligible(
+    mode: str,
+    outdoor_temperature: float | None,
+    heat_below: float,
+    cool_above: float,
+) -> bool:
+    """Return whether the weather calls for easing off instead of stopping.
+
+    Below the heat threshold (or above the cool one) a unit needs long runs
+    just to hold target, so stopping at target only starts a sawtooth.
+    """
+    if outdoor_temperature is None or not math.isfinite(outdoor_temperature):
+        return False
+    if mode == "heat":
+        return outdoor_temperature < heat_below
+    if mode == "cool":
+        return outdoor_temperature > cool_above
+    return False
+
+
+class EaseOff:
+    """Keep a cycle running gently at target in extreme weather.
+
+    When a heat or cool cycle reaches target and the weather qualifies, the
+    controller lowers demand (a small setpoint offset and the lowest fan
+    tier) instead of switching off. The cycle still ends if the room runs
+    clearly past target, or stays a little past it for ten minutes, so
+    easing off never banks more than half a degree.
+    """
+
+    def __init__(self) -> None:
+        self.active = False
+        self._over_since: datetime | None = None
+
+    def reset(self) -> None:
+        self.active = False
+        self._over_since = None
+
+    def decide(
+        self, now: datetime, *, cooling: bool, current: float, target: float
+    ) -> tuple[bool, str]:
+        """Return (stop, reason) for a cycle whose stop condition is met."""
+        # Round away float noise: 75 - 74.7 must count as 0.3°F past target.
+        over = round(target - current if cooling else current - target, 6)
+        if over >= EASE_OFF_HARD_OVERSHOOT:
+            self.reset()
+            return True, f"room {over:.1f}°F past target while easing off"
+        if over >= EASE_OFF_SOFT_OVERSHOOT:
+            if self._over_since is None:
+                self._over_since = now
+            elif now - self._over_since >= EASE_OFF_SOFT_HOLD:
+                self.reset()
+                return True, (
+                    f"room held {EASE_OFF_SOFT_OVERSHOOT:.1f}°F past target for "
+                    f"{int(EASE_OFF_SOFT_HOLD.total_seconds() // 60)} min"
+                )
+        else:
+            self._over_since = None
+        self.active = True
+        return False, "easing off instead of stopping"

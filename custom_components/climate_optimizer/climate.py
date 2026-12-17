@@ -46,6 +46,9 @@ from .const import (
     CONF_AREA_ID,
     CONF_COOL_TARGET,
     CONF_DEADBAND,
+    CONF_DEFROST_SENSOR,
+    CONF_EASE_OFF_COOL_ABOVE_OUTDOOR,
+    CONF_EASE_OFF_HEAT_BELOW_OUTDOOR,
     CONF_DOWNSTREAM_CLIMATE,
     CONF_EMERGENCY_COOL_ABOVE_INDOOR,
     CONF_EMERGENCY_COOL_ABOVE_OUTDOOR,
@@ -73,6 +76,8 @@ from .const import (
     CONF_TICK_INTERVAL,
     DEFAULT_COOL_TARGET,
     DEFAULT_DEADBAND,
+    DEFAULT_EASE_OFF_COOL_ABOVE_OUTDOOR,
+    DEFAULT_EASE_OFF_HEAT_BELOW_OUTDOOR,
     DEFAULT_EMERGENCY_COOL_ABOVE_INDOOR,
     DEFAULT_EMERGENCY_COOL_ABOVE_OUTDOOR,
     DEFAULT_EMERGENCY_COOL_SETPOINT,
@@ -97,10 +102,14 @@ from .const import (
     FAN_TIER_KEYS,
 )
 from .control import (
+    EASE_OFF_OFFSET,
+    DefrostTracker,
+    EaseOff,
     RecoveryCompensator,
     ThermalLearner,
     TemperatureTracker,
     confidence_aware_stop,
+    ease_off_eligible,
     gentle_setpoint_offset,
 )
 from .fan_limit import fan_limit_signal
@@ -205,6 +214,20 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         self._source_humidity: str | None = cfg.get(CONF_SOURCE_HUMIDITY_SENSOR)
         self._downstream: str = cfg[CONF_DOWNSTREAM_CLIMATE]
         self._outdoor_sensor: str | None = cfg.get(CONF_OUTDOOR_TEMP_SENSOR)
+        self._defrost_sensor: str | None = cfg.get(CONF_DEFROST_SENSOR)
+        self._defrost = DefrostTracker()
+        self._last_drive_key: tuple[HVACMode, float] | None = None
+        self._ease_off = EaseOff()
+        self._ease_off_heat_below = float(
+            cfg.get(
+                CONF_EASE_OFF_HEAT_BELOW_OUTDOOR, DEFAULT_EASE_OFF_HEAT_BELOW_OUTDOOR
+            )
+        )
+        self._ease_off_cool_above = float(
+            cfg.get(
+                CONF_EASE_OFF_COOL_ABOVE_OUTDOOR, DEFAULT_EASE_OFF_COOL_ABOVE_OUTDOOR
+            )
+        )
 
         self._heat_target = float(cfg.get(CONF_HEAT_TARGET, DEFAULT_HEAT_TARGET))
         self._cool_target = float(cfg.get(CONF_COOL_TARGET, DEFAULT_COOL_TARGET))
@@ -370,6 +393,8 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             tracked.append(self._source_humidity)
         if self._outdoor_sensor:
             tracked.append(self._outdoor_sensor)
+        if self._defrost_sensor:
+            tracked.append(self._defrost_sensor)
 
         self.async_on_remove(
             async_track_state_change_event(
@@ -496,6 +521,12 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             )
 
         active = self._active_mode
+        if active == HVACMode.HEAT and self._defrost.active:
+            phase = "defrosting" if self._defrost.phase == "defrost" else "recovering"
+            return (
+                f"Heating → {self._heat_target:.0f}°F (unit {phase}; holding)",
+                "mdi:snowflake-melt",
+            )
         if active in (HVACMode.HEAT, HVACMode.COOL):
             if active == HVACMode.HEAT:
                 target = self._heat_target
@@ -510,6 +541,8 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                 bits.append(f"(settling sensor {settle_remaining}s)")
                 icon = "mdi:timer-sand-paused"
             extras: list[str] = []
+            if self._ease_off.active:
+                extras.append("easing off")
             if self._fan_limit_active():
                 extras.append(f"fan ≤ {self._fan_limit_mode_value()}")
             if self._ds_stale:
@@ -517,8 +550,13 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             if extras:
                 bits.append("(" + ", ".join(extras) + ")")
                 # Stalled-and-pushing gets a distinctive icon so it stands
-                # out from a normal cycle on the dashboard.
-                icon = "mdi:rocket-launch"
+                # out from a normal cycle on the dashboard; easing off alone
+                # is the opposite, a deliberately gentle run.
+                icon = (
+                    "mdi:speedometer-slow"
+                    if extras == ["easing off"]
+                    else "mdi:rocket-launch"
+                )
             return " ".join(bits), icon
 
         # Idle inside the deadband — show how close we are to either edge
@@ -583,6 +621,11 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             "source_humidity_sensor": self._source_humidity,
             "downstream_climate": self._downstream,
             "outdoor_temp_sensor": self._outdoor_sensor,
+            "defrost_sensor": self._defrost_sensor,
+            "defrost": self._defrost.as_dict(dt_util.utcnow()),
+            "ease_off_active": self._ease_off.active,
+            "ease_off_heat_below_outdoor": self._ease_off_heat_below,
+            "ease_off_cool_above_outdoor": self._ease_off_cool_above,
             "emergency_enabled": self._emergency_enable,
             "emergency_active": self._emergency_active,
             "emergency_indoor_enabled": self._emergency_indoor_enable,
@@ -760,6 +803,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             self._emergency_indoor_mode = None
             await self._async_stop_downstream()
             self._thermal_learner.reset_observation()
+            self._defrost.reset()
             self._decision_reason = "Virtual device is OFF"
             self._attr_hvac_action = HVACAction.OFF
             self.async_write_ha_state()
@@ -767,6 +811,17 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
         allow_heat = self._attr_hvac_mode in (HVACMode.HEAT_COOL, HVACMode.HEAT)
         allow_cool = self._attr_hvac_mode in (HVACMode.HEAT_COOL, HVACMode.COOL)
+
+        # Track defrost before anything consumes the unit's readings: the
+        # indoor coil runs cold in reverse cycle, so the unit sensor, room
+        # trend and delivered heat are all temporarily meaningless.
+        self._defrost.update(
+            dt_util.utcnow(),
+            heating=ds_state.state == HVACMode.HEAT.value,
+            sensor_on=self._defrost_sensor_on(),
+            hvac_action=ds_state.attributes.get("hvac_action"),
+            unit_temp=_as_float_attr(ds_state.attributes.get("current_temperature")),
+        )
 
         room_temp = self.current_temperature
         self._last_room_temp = room_temp
@@ -825,7 +880,10 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         now = dt_util.utcnow()
         outdoor_temp = self._outdoor_temperature()
         expected = self._active_mode.value if self._active_mode else "off"
-        if ds_state.state == expected:
+        if self._defrost.active:
+            # Defrost and coil recovery say nothing about delivered heat.
+            self._thermal_learner.reset_observation()
+        elif ds_state.state == expected:
             self._thermal_learner.observe(
                 now,
                 control_temp,
@@ -887,6 +945,8 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             # Running: use trajectory-aware cutoff.  We never deliberately
             # bank heat/cold beyond the target merely to lengthen an off
             # period; that behavior was the main source of large sawteeth.
+            # The one exception is ease-off in extreme weather, which keeps
+            # a gentle run going and is bounded to 0.5°F past target.
             stop_at = (
                 self._cool_target if desired == HVACMode.COOL else self._heat_target
             )
@@ -908,12 +968,70 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                     estimate.slope_per_minute if estimate is not None else None
                 ),
             )
+            if stopped and ease_off_eligible(
+                desired.value,
+                outdoor_temp,
+                self._ease_off_heat_below,
+                self._ease_off_cool_above,
+            ):
+                # Extreme weather: the unit needs long runs to hold target,
+                # so stopping here only starts a sawtooth. Lower demand and
+                # keep running unless the room runs clearly past target.
+                measured_reached = (
+                    control_temp <= stop_at
+                    if desired == HVACMode.COOL
+                    else control_temp >= stop_at
+                )
+                if not measured_reached or self._start_settle_remaining_s() > 0:
+                    # Only the projection says stop (or the start-up plume
+                    # may be fooling the sensor): keep normal demand rather
+                    # than cut it while the room is still short.
+                    stopped, ease_reason = False, "projected stop ignored"
+                    self._ease_off.reset()
+                else:
+                    stopped, ease_reason = self._ease_off.decide(
+                        now,
+                        cooling=desired == HVACMode.COOL,
+                        current=control_temp,
+                        target=stop_at,
+                    )
+                if not self._ease_off.active and not stopped:
+                    transition_reason = (
+                        f"{desired.value.upper()}: projected stop ignored in "
+                        f"ease-off weather (outdoor {outdoor_temp:.0f}°F); "
+                        "continuing until the room reaches target"
+                    )
+                elif stopped:
+                    stop_reason = ease_reason
+                else:
+                    transition_reason = (
+                        f"{desired.value.upper()}: reached {stop_at:.1f}°F with "
+                        f"outdoor {outdoor_temp:.0f}°F beyond the ease-off "
+                        f"threshold; {ease_reason}"
+                    )
+            elif not stopped:
+                # Back below target (or outdoor no longer qualifies with the
+                # room short of target): resume normal demand.
+                self._ease_off.reset()
             # Suppress the stop check during the post-start sensor-settle
             # window: the downstream blower can spike a nearby room sensor
             # 3-5°F within the first minute or two of running, which would
             # otherwise satisfy stop_at instantly and shut the cycle down
             # before the room mass actually moves.
             settle_remaining = self._start_settle_remaining_s()
+            clearly_past = (
+                control_temp <= stop_at - 0.5
+                if desired == HVACMode.COOL
+                else control_temp >= stop_at + 0.5
+            )
+            if stopped and self._defrost.active and not clearly_past:
+                # Cold coil air can swing the room sensor either way; make no
+                # marginal stop decision until heat is delivered again.
+                stopped = False
+                transition_reason = (
+                    f"{desired.value.upper()}: stop condition met during "
+                    "defrost or coil recovery; holding until it ends"
+                )
             if stopped and settle_remaining > 0:
                 stopped = False
                 transition_reason = (
@@ -1020,6 +1138,10 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
     def _indoor_emergency_guard(self, ds_state: State) -> HVACMode | None:
         """Use the unit reading only as a coarse guard, never as room feedback."""
+        if self._defrost.active:
+            # The unit reading plunges with the cold coil; keep the last
+            # decision rather than react to it.
+            return self._emergency_indoor_mode
         indoor = _as_float_attr(ds_state.attributes.get("current_temperature"))
         reported = getattr(ds_state, "last_reported", ds_state.last_updated)
         age = (dt_util.utcnow() - reported).total_seconds()
@@ -1204,7 +1326,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                 if age > BIAS_STALE_AFTER_S and room_delta > BIAS_STALE_ROOM_DELTA:
                     ds_stale = True
 
-            if not ds_stale:
+            if not ds_stale and not self._defrost.active:
                 raw_bias = ds_current - room_temp
                 if self._ds_bias_ema is None:
                     self._ds_bias_ema = raw_bias
@@ -1215,13 +1337,18 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                     )
         self._ds_stale = ds_stale
 
+        easing = self._ease_off.active
         if mode == HVACMode.COOL:
             error = max(0.0, room_temp - self._cool_target)
             active_offset = gentle_setpoint_offset(error, self._offset)
+            if easing:
+                active_offset = min(active_offset, EASE_OFF_OFFSET)
             raw_setpoint = self._cool_target - active_offset
         else:
             error = max(0.0, self._heat_target - room_temp)
             active_offset = gentle_setpoint_offset(error, self._offset)
+            if easing:
+                active_offset = min(active_offset, EASE_OFF_OFFSET)
             raw_setpoint = self._heat_target + active_offset
 
         # Only observe confirmed normal operation after the startup settle
@@ -1229,23 +1356,55 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         headroom = (
             raw_setpoint - ds_min if mode == HVACMode.COOL else ds_max - raw_setpoint
         )
-        recovery = self._recovery.update(
-            now,
-            mode=mode.value,
-            target=self._cool_target if mode == HVACMode.COOL else self._heat_target,
-            current=room_temp,
-            max_offset=min(self._recovery_max_offset, max(0.0, headroom)),
-            delay_minutes=self._recovery_delay,
-            confirmed=(
-                ds_state.state == mode.value and self._start_settle_remaining_s() == 0
-            ),
-        )
+        defrost_hold = self._defrost.active
+        if defrost_hold:
+            # A defrost is a pause, not a shortfall: neither count it toward
+            # a boost nor reset what was already earned.
+            recovery = self._recovery.hold(now, "holding through defrost")
+        else:
+            recovery = self._recovery.update(
+                now,
+                mode=mode.value,
+                target=(
+                    self._cool_target if mode == HVACMode.COOL else self._heat_target
+                ),
+                current=room_temp,
+                max_offset=min(self._recovery_max_offset, max(0.0, headroom)),
+                delay_minutes=self._recovery_delay,
+                confirmed=(
+                    ds_state.state == mode.value
+                    and self._start_settle_remaining_s() == 0
+                ),
+            )
         raw_setpoint += -recovery if mode == HVACMode.COOL else recovery
         setpoint = self._clamp(raw_setpoint, ds_min, ds_max, ds_step)
         available_fan = ds_state.attributes.get(ATTR_FAN_MODES) or []
 
-        fan_mode = self._pick_fan_mode(error, available_fan)
+        fan_boost = not defrost_hold and not easing and self._defrost.fan_boost(now)
+        # Easing off runs the lowest tier: the room is at target and the aim
+        # is the gentlest continuous output, not recovery.
+        fan_mode = self._pick_fan_mode(
+            0.0 if easing else error,
+            available_fan,
+            tier_bump=1 if fan_boost else 0,
+        )
+        drive_key = (
+            mode,
+            self._cool_target if mode == HVACMode.COOL else self._heat_target,
+        )
+        if (
+            self._defrost.phase == "defrost"
+            and self._last_pushed_setpoint is not None
+            and self._last_drive_key == drive_key
+        ):
+            # The indoor fan is stopped and the room drop is not the room's:
+            # keep the pre-defrost command instead of escalating mid-defrost.
+            # Coil recovery is excluded so heat ramps as soon as it resumes,
+            # and a target or mode change always takes effect.
+            setpoint = self._last_pushed_setpoint
+            fan_mode = self._last_fan_tier or fan_mode
         fan_mode = self._cap_fan_mode(fan_mode, available_fan)
+        self._last_drive_key = drive_key
 
         self._last_error = error
         self._last_pushed_setpoint = setpoint
@@ -1282,6 +1441,23 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             if self._fan_limit_active()
             else ""
         )
+        if defrost_hold:
+            stage = (
+                "in progress" if self._defrost.phase == "defrost" else "coil recovery"
+            )
+            held = (
+                "holding setpoint, fan, recovery and learning"
+                if stage == "in progress"
+                else "pausing recovery and learning"
+            )
+            limit_note += f" Unit defrost ({stage}): {held}."
+        elif fan_boost:
+            limit_note += " Post-defrost fan boost (+1 tier)."
+        if easing:
+            limit_note += (
+                " Easing off (extreme outdoor temperature): reduced offset and"
+                " lowest fan instead of stopping."
+            )
 
         return (
             f"{mode.value.upper()}ING: room {room_temp:.1f}°F, {target_label}, "
@@ -1392,6 +1568,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
     async def _async_stop_downstream(self) -> None:
         self._recovery.reset("stopped")
+        self._ease_off.reset()
         # Discard superseded actuator requests, but preserve an outstanding OFF
         # attempt so repeated idle ticks respect its backoff.
         for key in ("setpoint", "fan_mode"):
@@ -1406,6 +1583,15 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         )
 
     # ------------------------------------------------------------------ helpers
+
+    def _defrost_sensor_on(self) -> bool | None:
+        """Return the configured defrost sensor, or None to use hvac_action."""
+        if not self._defrost_sensor:
+            return None
+        state = self.hass.states.get(self._defrost_sensor)
+        if state is None or state.state not in ("on", "off"):
+            return None
+        return state.state == "on"
 
     def _outdoor_temperature(self) -> float | None:
         """Return the optional outdoor sensor value when usable."""
@@ -1494,7 +1680,9 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             return limit
         return ranked[min(ranked.index(requested), ranked.index(limit))]
 
-    def _pick_fan_mode(self, error: float, available: list[str]) -> str | None:
+    def _pick_fan_mode(
+        self, error: float, available: list[str], tier_bump: int = 0
+    ) -> str | None:
         if not available:
             return None
         # Build the list of tiers whose fan mode is actually offered by
@@ -1511,7 +1699,10 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             if error <= tier["max_error"]:
                 natural_idx = idx
                 break
-        return usable[natural_idx]["fan_mode"]
+        # Several tiers may share a mode; a bump moves to the next distinct one.
+        modes = list(dict.fromkeys(t["fan_mode"] for t in usable))
+        idx = modes.index(usable[natural_idx]["fan_mode"])
+        return modes[min(len(modes) - 1, idx + max(0, tier_bump))]
 
     def _downstream_limits(
         self, ds_state: State | None = None
