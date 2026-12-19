@@ -233,6 +233,45 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             await self.command()
             self.assertEqual(self.call.call_count, before + 1)
 
+    async def setpoint(self, current, desired):
+        await self.device._async_command(
+            "setpoint", current, desired, "set_temperature", "temperature"
+        )
+
+    async def test_setpoint_rounded_by_device_counts_as_confirmed(self):
+        # A 0.6-step unit asked for 67.8 reports back a whole-degree 68.
+        await self.setpoint(None, 67.8)
+        self.assertEqual(self.call.call_count, 1)
+        for _ in range(5):
+            self.clock += 300
+            await self.setpoint(68, 67.8)
+        self.assertEqual(self.call.call_count, 1)
+        self.assertNotIn("setpoint", self.device._last_sent)
+        # A real miss is still corrected.
+        self.clock += 300
+        await self.setpoint(70, 67.8)
+        self.assertEqual(self.call.call_count, 2)
+
+    async def test_unconfirmed_setpoint_stops_after_attempt_cap(self):
+        cap = NS["SETPOINT_MAX_ATTEMPTS"]
+        await self.setpoint(72, 68)
+        with self.assertLogs("delivery_test_climate", logging.WARNING) as logs:
+            for _ in range(cap + 5):
+                self.clock += 300
+                await self.setpoint(72, 68)
+        self.assertEqual(self.call.call_count, cap)
+        self.assertEqual(sum("giving up" in line for line in logs.output), 1)
+        # A new target starts over.
+        await self.setpoint(72, 66)
+        self.assertEqual(self.call.call_count, cap + 1)
+
+    async def test_mode_retries_are_not_capped(self):
+        await self.command()
+        for _ in range(NS["SETPOINT_MAX_ATTEMPTS"] + 3):
+            self.clock += 300
+            await self.command()
+        self.assertEqual(self.call.call_count, NS["SETPOINT_MAX_ATTEMPTS"] + 4)
+
     async def test_confirmation_then_external_off_reasserts_immediately(self):
         await self.command()
         await self.command(current="cool")

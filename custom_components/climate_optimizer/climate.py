@@ -120,6 +120,14 @@ CYCLE_HISTORY = 4
 COMMAND_RETRY_BASE_S = 30
 COMMAND_RETRY_MAX_S = 300
 COMMAND_TIMEOUT_S = 30
+# A device may report its setpoint rounded to whole degrees (or 0.5 °C) even
+# when it advertises a finer step, so a numeric setpoint within this many
+# degrees of the request counts as confirmed.
+SETPOINT_CONFIRM_TOLERANCE = 0.5
+# Setpoint writes that never confirm stop after this many attempts; a new
+# desired value starts over. Mode changes keep retrying, since a unit left off
+# matters, but a setpoint that lands a fraction off does not.
+SETPOINT_MAX_ATTEMPTS = 10
 
 # Downstream temperature bias: the minisplit's own sensor often disagrees
 # with the actual room because of mounting height, discharge air, or lag.
@@ -1622,7 +1630,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
     def _should_send(self, key: str, current: Any, desired: Any) -> bool:
         """Deduplicate pending writes while still correcting later drift."""
-        if current == desired:
+        if self._command_confirmed(key, current, desired):
             # The downstream confirmed an earlier write. Removing the pending
             # marker lets a subsequent manual/cloud change be re-asserted.
             self._last_sent.pop(key, None)
@@ -1634,8 +1642,32 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         if attempt is None:
             return True
         sent_at, count = attempt
+        if key == "setpoint" and count >= SETPOINT_MAX_ATTEMPTS:
+            if count == SETPOINT_MAX_ATTEMPTS:
+                _LOGGER.warning(
+                    "Downstream %s still reports setpoint=%s after %s attempts "
+                    "to set %s; giving up until the target changes",
+                    self._downstream,
+                    current,
+                    count,
+                    desired,
+                )
+                self._command_attempts[key] = (sent_at, count + 1)
+            return False
         delay = min(COMMAND_RETRY_MAX_S, COMMAND_RETRY_BASE_S * 2 ** min(count - 1, 4))
         return monotonic() - sent_at >= delay
+
+    @staticmethod
+    def _command_confirmed(key: str, current: Any, desired: Any) -> bool:
+        """Return whether the downstream already reports the desired value."""
+        if current == desired:
+            return True
+        if key != "setpoint":
+            return False
+        try:
+            return abs(float(current) - float(desired)) <= SETPOINT_CONFIRM_TOLERANCE
+        except (TypeError, ValueError):
+            return False
 
     def _fan_limit_active(self) -> bool:
         """Return whether the temporary fan cap is still active."""
