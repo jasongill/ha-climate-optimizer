@@ -103,6 +103,7 @@ from .const import (
 )
 from .control import (
     EASE_OFF_OFFSET,
+    BiasCompensator,
     DefrostTracker,
     EaseOff,
     RecoveryCompensator,
@@ -131,15 +132,17 @@ SETPOINT_MAX_ATTEMPTS = 10
 
 # Downstream temperature bias: the minisplit's own sensor often disagrees
 # with the actual room because of mounting height, discharge air, or lag.
-# We retain an EMA as a diagnostic, but never use it to increase demand.
+# The EMA below is a diagnostic. The setpoint correction uses
+# BiasCompensator (control.py), which filters running samples separately and
+# engages only on a unit that has been held at its own setpoint short of
+# target.
 BIAS_EMA_ALPHA = 0.2
 # Aux/Midea minisplits often only refresh their reported current_temperature
 # on a write (mode change, setpoint change), so the value can be hours
 # stale. We declare the downstream sensor STALE — and stop feeding it into
 # the bias EMA — when it has been unchanged for BIAS_STALE_AFTER_S while
 # the room sensor has moved by more than BIAS_STALE_ROOM_DELTA °F. The
-# previously-learned EMA remains diagnostic only; recovery uses room
-# progress rather than this potentially misleading sensor difference.
+# same staleness check keeps frozen readings out of the setpoint correction.
 BIAS_STALE_AFTER_S = 10 * 60
 BIAS_STALE_ROOM_DELTA = 1.0
 
@@ -341,6 +344,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         # room sensor. Persists across cycles since it's a property of
         # the install, not the room dynamics.
         self._ds_bias_ema: float | None = None
+        self._bias_comp = BiasCompensator()
 
         # Staleness tracking for the downstream sensor — many minisplit
         # platforms only refresh on write events, so we have to detect
@@ -394,6 +398,9 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             restored_bias = _as_float_attr(attrs.get("downstream_sensor_bias"))
             if restored_bias is not None:
                 self._ds_bias_ema = restored_bias
+            # The correction must survive an options reload: dropping it
+            # would let a high-reading unit stop short again.
+            self._bias_comp.restore(attrs.get("unit_bias_compensation"))
             self._thermal_learner.restore(attrs.get("thermal_learning"))
 
         tracked = [self._source_temp, self._downstream]
@@ -659,6 +666,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                 round(self._ds_bias_ema, 2) if self._ds_bias_ema is not None else None
             ),
             "downstream_sensor_stale": self._ds_stale,
+            "unit_bias_compensation": self._bias_comp.as_dict(),
             "downstream_sensor_age_s": (
                 int((dt_util.utcnow() - self._ds_last_change_at).total_seconds())
                 if self._ds_last_change_at
@@ -1359,6 +1367,27 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                 active_offset = min(active_offset, EASE_OFF_OFFSET)
             raw_setpoint = self._heat_target + active_offset
 
+        # Correct for a unit sensor that misreads the room, so the unit's own
+        # thermostat sees the room's real shortfall. Only running, fresh,
+        # non-defrost readings after the start settle count.
+        target = self._cool_target if mode == HVACMode.COOL else self._heat_target
+        bias_adjust = self._bias_comp.update(
+            now,
+            mode=mode.value,
+            room=room_temp,
+            target=target,
+            unit_temp=ds_current,
+            unit_setpoint=_as_float_attr(ds_state.attributes.get(ATTR_TEMPERATURE)),
+            unit_action=ds_state.attributes.get("hvac_action"),
+            eligible=(
+                not ds_stale
+                and not self._defrost.active
+                and ds_state.state == mode.value
+                and self._start_settle_remaining_s() == 0
+            ),
+        )
+        raw_setpoint += bias_adjust
+
         # Only observe confirmed normal operation after the startup settle
         # window. Clip the accumulator to actuator headroom to avoid windup.
         headroom = (
@@ -1373,9 +1402,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             recovery = self._recovery.update(
                 now,
                 mode=mode.value,
-                target=(
-                    self._cool_target if mode == HVACMode.COOL else self._heat_target
-                ),
+                target=target,
                 current=room_temp,
                 max_offset=min(self._recovery_max_offset, max(0.0, headroom)),
                 delay_minutes=self._recovery_delay,
@@ -1433,8 +1460,9 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         if self._ds_bias_ema is not None:
             stale_marker = " STALE" if self._ds_stale else ""
             bias_note = (
-                f" Unit sensor bias {self._ds_bias_ema:+.1f}°F{stale_marker}"
-                " (diagnostic only)."
+                f" Unit sensor bias {self._ds_bias_ema:+.1f}°F{stale_marker};"
+                f" setpoint correction {bias_adjust:+.1f}°F"
+                f" ({self._bias_comp.reason})."
             )
         elif ds_current is None:
             bias_note = " Unit sensor not reported."
@@ -1471,7 +1499,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             f"{mode.value.upper()}ING: room {room_temp:.1f}°F, {target_label}, "
             f"error {error:.1f}°F. Pushing downstream setpoint to "
             f"{setpoint:.0f}°F (target {offset_sign} {active_offset:.1f}°F "
-            "gentle offset, "
+            f"gentle offset {bias_adjust:+.1f}°F unit-sensor correction, "
             f"clamped to {ds_min:.0f}–{ds_max:.0f}). "
             f"Recovery {offset_sign}{recovery:.1f}°F ({self._recovery.reason}). "
             f"Fan tier: {fan_mode or 'n/a'}.{bias_note}{trend_note}"

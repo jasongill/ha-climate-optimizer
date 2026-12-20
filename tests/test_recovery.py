@@ -105,10 +105,12 @@ class RecoveryControllerTests(unittest.IsolatedAsyncioTestCase):
         self.device._heat_target = 67
         self.device._recovery_max_offset = 3
         self.device._async_send = AsyncMock()
+        # The unit reads the room, so recovery is exercised without the
+        # unit-sensor correction (see test_bias.py).
         self.states["climate.split"] = state(
             "heat",
             temperature=69,
-            current_temperature=73,
+            current_temperature=66,
             fan_mode="low",
             fan_modes=["low", "medium", "high"],
             min_temp=60,
@@ -142,6 +144,7 @@ class RecoveryControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cooling_subtracts_boost(self):
         self.states["climate.split"].state = "cool"
+        self.states["climate.split"].attributes["current_temperature"] = 73
         for minute in range(36):
             await self.drive(minute, current=73, mode=HVACMode.COOL)
         self.assertEqual(self.device._async_send.call_args.args[2], 69)

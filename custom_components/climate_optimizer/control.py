@@ -713,3 +713,198 @@ class EaseOff:
             self._over_since = None
         self.active = True
         return False, "easing off instead of stopping"
+
+
+BIAS_COMP_MAX = 10.0
+BIAS_SAMPLE_WINDOW = timedelta(minutes=30)
+BIAS_MIN_SAMPLES = 5
+BIAS_GLITCH = 20.0
+BIAS_ENGAGE_SHORTFALL = 1.0
+BIAS_ENGAGE_PINNED_WITHIN = 1.0
+BIAS_ENGAGE_AFTER = timedelta(minutes=10)
+BIAS_ENGAGE_MAX_PROGRESS = 0.3
+BIAS_HYSTERESIS = 0.5
+BIAS_SLEW = 1.0
+BIAS_SLEW_INTERVAL = timedelta(minutes=10)
+BIAS_GAP = timedelta(minutes=5)
+_BIAS_RUNNING_ACTION = {"heat": "heating", "cool": "cooling"}
+
+
+class _ModeBias:
+    def __init__(self) -> None:
+        self.samples: deque[tuple[datetime, float]] = deque()
+        self.estimate: float | None = None
+        self.engaged = False
+        self.applied = 0.0
+        self.pinned_since: datetime | None = None
+        self.pinned_room = 0.0
+        self.changed_at: datetime | None = None
+        self.last_update: datetime | None = None
+
+
+class BiasCompensator:
+    """Correct the pushed setpoint for a unit sensor that misreads the room.
+
+    A wall unit regulates its own sensor, which in heat often sits in the warm
+    discharge air and reads several degrees above the room. Its thermostat is
+    then satisfied, and the unit throttles or stops, while the room is still
+    short of target. Adding the measured bias to the pushed setpoint makes the
+    unit see the room's real shortfall.
+
+    It is applied only to a unit that has shown the problem: for ten
+    continuous minutes the room stays at least a degree short of target and
+    gains less than 0.3 degrees, while the unit reads at or above (within a
+    degree of) its own setpoint. A normal start sits only about the deadband
+    below target, so it cannot qualify. Once engaged, the correction stays
+    engaged for that mode, across restarts. Units that keep
+    delivering heat however their sensor reads are left unchanged. Only the
+    demand-increasing side is used (a unit reading high in heat, or low in
+    cool). The bias is the median of running samples over 30 minutes, which
+    skips start-up, defrost and stale readings. The result is capped, and once
+    engaged it moves in steps of at most a degree every ten minutes.
+    """
+
+    def __init__(self) -> None:
+        self._modes = {"heat": _ModeBias(), "cool": _ModeBias()}
+        self.reason = "no data"
+
+    def state(self, mode: str) -> _ModeBias | None:
+        return self._modes.get(mode)
+
+    def applied(self, mode: str) -> float:
+        """Return the signed setpoint adjustment currently in force."""
+        state = self._modes.get(mode)
+        if state is None:
+            return 0.0
+        return _mode_direction(mode) * state.applied
+
+    def update(
+        self,
+        now: datetime,
+        *,
+        mode: str,
+        room: float,
+        target: float,
+        unit_temp: float | None,
+        unit_setpoint: float | None,
+        unit_action: str | None,
+        eligible: bool,
+    ) -> float:
+        """Consume one observation; return the signed setpoint adjustment."""
+        state = self._modes.get(mode)
+        if state is None or not math.isfinite(room) or not math.isfinite(target):
+            return 0.0
+        direction = _mode_direction(mode)
+        if state.last_update is not None and (
+            now < state.last_update or now - state.last_update > BIAS_GAP
+        ):
+            # A stopped cycle or clock reversal breaks the pinned interval.
+            state.pinned_since = None
+        state.last_update = now
+
+        usable = (
+            eligible and unit_temp is not None and math.isfinite(unit_temp)
+        )
+        if usable and unit_action in (None, _BIAS_RUNNING_ACTION[mode]):
+            raw = unit_temp - room
+            if abs(raw) <= BIAS_GLITCH:
+                if state.samples and now < state.samples[-1][0]:
+                    state.samples.clear()
+                state.samples.append((now, raw))
+        cutoff = now - BIAS_SAMPLE_WINDOW
+        while state.samples and state.samples[0][0] < cutoff:
+            state.samples.popleft()
+        if len(state.samples) >= BIAS_MIN_SAMPLES:
+            state.estimate = float(median(v for _, v in state.samples))
+
+        wanted = 0.0
+        if state.estimate is not None:
+            wanted = max(0.0, min(BIAS_COMP_MAX, direction * state.estimate))
+
+        if not state.engaged:
+            pinned = (
+                usable
+                and unit_setpoint is not None
+                and math.isfinite(unit_setpoint)
+                and (target - room) * direction >= BIAS_ENGAGE_SHORTFALL
+                and (unit_setpoint - unit_temp) * direction
+                <= BIAS_ENGAGE_PINNED_WITHIN
+            )
+            if pinned and state.pinned_since is not None and (
+                (room - state.pinned_room) * direction >= BIAS_ENGAGE_MAX_PROGRESS
+            ):
+                # The room is recovering on its own; this is not a stall.
+                pinned = False
+            if not pinned:
+                state.pinned_since = None
+            elif state.pinned_since is None:
+                state.pinned_since = now
+                state.pinned_room = room
+            if (
+                state.pinned_since is not None
+                and now - state.pinned_since >= BIAS_ENGAGE_AFTER
+                and wanted > 0
+            ):
+                state.engaged = True
+                state.applied = round(wanted, 1)
+                state.changed_at = now
+                self.reason = "engaged: unit held at its setpoint short of target"
+            else:
+                self.reason = (
+                    "not engaged (unit has not stalled short of target)"
+                    if state.pinned_since is None
+                    else "watching: unit at its setpoint short of target"
+                )
+            return direction * state.applied
+
+        if abs(wanted - state.applied) >= BIAS_HYSTERESIS and (
+            state.changed_at is None
+            or now < state.changed_at
+            or now - state.changed_at >= BIAS_SLEW_INTERVAL
+        ):
+            step = max(-BIAS_SLEW, min(BIAS_SLEW, wanted - state.applied))
+            state.applied = round(state.applied + step, 1)
+            state.changed_at = now
+        self.reason = "engaged"
+        return direction * state.applied
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return restart-safe, attribute-friendly state."""
+        return {
+            "version": 1,
+            **{
+                mode: {
+                    "estimate": round(s.estimate, 2)
+                    if s.estimate is not None
+                    else None,
+                    "engaged": s.engaged,
+                    "applied": round(_mode_direction(mode) * s.applied, 1),
+                }
+                for mode, s in self._modes.items()
+            },
+        }
+
+    def restore(self, data: Any) -> None:
+        """Restore per-mode estimates; ignore malformed or out-of-range state."""
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return
+        for mode, state in self._modes.items():
+            item = data.get(mode)
+            if not isinstance(item, dict):
+                continue
+            direction = _mode_direction(mode)
+            try:
+                estimate = item.get("estimate")
+                estimate = None if estimate is None else float(estimate)
+                applied = direction * float(item.get("applied", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if estimate is not None and (
+                not math.isfinite(estimate) or abs(estimate) > BIAS_GLITCH
+            ):
+                continue
+            if not math.isfinite(applied) or not 0.0 <= applied <= BIAS_COMP_MAX:
+                continue
+            state.estimate = estimate
+            state.engaged = item.get("engaged") is True
+            state.applied = applied if state.engaged else 0.0

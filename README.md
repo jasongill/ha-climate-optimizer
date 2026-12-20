@@ -4,6 +4,18 @@ A Home Assistant custom integration that wraps a "dumb" climate device (such as 
 
 Each virtual climate device pairs one room sensor with one downstream climate entity and runs its own control loop, so you can get tight room-level behavior out of equipment that would otherwise let temperature drift or idle its indoor fan 24/7.
 
+## v0.13.0 — correct for a unit sensor that reads the wrong temperature
+
+- **Unit-sensor correction.** A wall unit regulates its own sensor, which in
+  heat often sits in its warm discharge air and reads 7–8°F above the room. Its
+  thermostat is then satisfied, and it throttles or stops, while the room is
+  still short. When a unit shows that (for 10 minutes the room stays at least
+  1°F short of target and gains under 0.3°F, while the unit reads at or near
+  its own setpoint), the
+  controller adds the measured bias to the pushed setpoint, so the unit sees
+  the room's real shortfall. Units whose rooms keep warming are left
+  unchanged. See [Unit-sensor correction](#unit-sensor-correction).
+
 ## v0.12.0 — defrost awareness and ease-off in extreme weather
 
 - **Defrost awareness.** During a heat pump defrost and the indoor-coil recovery
@@ -80,7 +92,18 @@ Remote room sensors react more slowly than air at a wall-mounted mini split. The
 
 The configured downstream offset is the maximum base offset. Within 1°F of target, the controller uses at most a 2°F offset; from 1–3°F error it interpolates smoothly toward the configured maximum. Fan mode continues to follow the configured tiers. The only automatic step past the natural tier is a 10-minute, one-tier bump after a heat pump defrost (see below).
 
-The mini split's own temperature bias is retained as a diagnostic attribute but does not increase demand. This avoids extreme commands when a wall-unit sensor is stale or reads in the cold/warm discharge plume.
+### Unit-sensor correction
+
+A mini split runs until its own sensor reaches its setpoint. When that sensor reads well above the room in heat (or below it in cool), the unit throttles or stops while the room is still short, and the gentle offset near target makes this worse. For example, if a unit's sensor reads 8°F above a room that should be at 68°F, a pushed setpoint of 70–74°F leaves it idling several degrees short.
+
+The controller corrects for this, but only on a unit that has shown the problem: for 10 continuous minutes the room stays at least 1°F short of target and gains less than 0.3°F, while the unit reads at or above (within 1°F of) its own setpoint. A normal start sits about one deadband below target, so it cannot qualify, and a room that is warming on its own does not count. Once engaged, the correction stays engaged for that mode, including across restarts; `unit_bias_compensation` shows whether it is. Once engaged, the correction is added to the pushed setpoint (target + gentle offset + correction), which makes the unit see the room's real shortfall:
+
+- The bias is the median of the unit-minus-room difference over the last 30 minutes, using only readings taken while the unit reports heating (or cooling), after the start settle, outside a defrost window, and not stale. Readings more than 20°F off are discarded.
+- Only the demand-increasing side is used: a unit reading high in heat, or low in cool. Heat and cool are tracked separately.
+- The correction is capped at 10°F, ignores changes under 0.5°F, and moves at most 1°F every 10 minutes. The downstream min/max clamp still applies, and the controller still stops at the room target.
+- It is saved in the entity's state, so a restart or options change does not drop it.
+
+The `downstream_sensor_bias` attribute remains the fast diagnostic average; `unit_bias_compensation` shows the filtered estimate, whether the correction is engaged, and the value applied, per mode.
 
 ### Ease off instead of stopping in extreme weather
 
@@ -108,7 +131,7 @@ The window starts when the optional **defrost binary sensor** turns on. Without 
 
 Each virtual device continuously learns bounded temperature-change rates separately for heating and cooling, for every fan mode it actually uses. When an outdoor sensor is configured, it also keeps coarse 10°F outdoor-temperature buckets so a mild spring day does not overwrite peak-summer behavior. The learner blends those estimates with the live room trend and learns the remaining temperature drift after shutdown.
 
-Learning persists in the entity's restored state across Home Assistant restarts. Confidence rises gradually over repeated observations. A large temperature discontinuity while the equipment is idle is treated as a likely sensor move: confidence is reduced and adaptation temporarily speeds up. Learned values affect predictive stopping only—they cannot select a higher fan tier, exceed a temporary fan limit, or push a more aggressive downstream setpoint.
+Learning persists in the entity's restored state across Home Assistant restarts. Confidence rises gradually over repeated observations. A large temperature discontinuity while the equipment is idle is treated as a likely sensor move: confidence is reduced and adaptation temporarily speeds up. Learned rates affect predictive stopping only—they cannot select a higher fan tier, exceed a temporary fan limit, or push a more aggressive downstream setpoint. (The separate unit-sensor correction does raise the setpoint; see above.)
 
 ### Visibility
 Control estimates and diagnostics are exposed as entity attributes:
@@ -124,6 +147,7 @@ Control estimates and diagnostics are exposed as entity attributes:
 | `settling_remaining_seconds` | Time before a post-cycle restart is allowed |
 | `downstream_sensor_bias` | Smoothed delta between minisplit sensor and room sensor |
 | `downstream_sensor_stale` | True when the minisplit sensor has frozen |
+| `unit_bias_compensation` | Per mode: filtered unit-sensor bias `estimate`, whether the correction is `engaged`, and the `applied` setpoint correction |
 | `downstream_sensor_age_s` | Seconds since the minisplit sensor last reported a new value |
 | `recent_heat_starts` / `recent_cool_starts` | Recent cycle start timestamps for diagnostics |
 | `defrost` | Defrost window `phase` (`defrost`, `recovery` or none), detection `source`, `count_since_restart`, `last_started`, `last_ended`, `fan_boost_active` |
@@ -266,5 +290,5 @@ These broad thresholds provide precautionary protection, not accurate room
 temperature limits. Missing/non-finite readings or downstream entity reports
 older than 60 minutes are ignored, retaining the outdoor fallback. A recent
 entity report does not prove that its indoor-temperature measurement refreshed.
-No learned sensor-bias correction is applied. The indoor guard is configurable
+The unit-sensor correction is not applied to these thresholds. The indoor guard is configurable
 in Advanced settings and can be disabled separately.
