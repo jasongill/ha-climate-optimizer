@@ -253,6 +253,19 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.setpoint(70, 67.8)
         self.assertEqual(self.call.call_count, 2)
 
+    async def test_setpoint_one_degree_off_from_celsius_steps_counts_as_confirmed(self):
+        # A unit storing 0.5 °C steps lands 80 °F on 26.5 °C and shows 79.
+        await self.setpoint(None, 80)
+        for reported in (79, 81, 80):
+            self.clock += 300
+            await self.setpoint(reported, 80)
+        self.assertEqual(self.call.call_count, 1)
+        self.assertNotIn("setpoint", self.device._last_sent)
+        # Two degrees off is a real miss.
+        self.clock += 300
+        await self.setpoint(78, 80)
+        self.assertEqual(self.call.call_count, 2)
+
     async def test_unconfirmed_setpoint_stops_after_attempt_cap(self):
         cap = NS["SETPOINT_MAX_ATTEMPTS"]
         await self.setpoint(72, 68)

@@ -4,6 +4,23 @@ A Home Assistant custom integration that wraps a "dumb" climate device (such as 
 
 Each virtual climate device pairs one room sensor with one downstream climate entity and runs its own control loop, so you can get tight room-level behavior out of equipment that would otherwise let temperature drift or idle its indoor fan 24/7.
 
+## v0.16.1 — safer emergency fallback and Celsius-step setpoints
+
+- **No emergency during startup.** For the first 2 minutes after the
+  integration starts, an unavailable room sensor is treated as still loading:
+  the downstream is left as it is instead of entering emergency mode. Stale or
+  stuck sensors are handled as before.
+- **The indoor guard no longer fights the weather.** With an outdoor reading,
+  the unit's own temperature can request emergency cooling only at 65°F
+  outdoor or warmer, and emergency heating only at 80°F or cooler. A unit that
+  was heating reads hot from its warm coil long after it stops; that reading
+  could previously switch the unit to cooling on a mild or cold day. Outside
+  those limits the outdoor thresholds decide alone.
+- **Setpoints in Celsius steps confirm.** A unit that stores its setpoint in
+  0.5 °C steps reports a °F request up to 1° off (80 shows as 79). A reported
+  setpoint within 1° of the request now counts as confirmed, so it is no
+  longer resent until the retry cap. A larger miss is still corrected.
+
 ## v0.16.0 — stall tuning in the options
 
 - **Per-device settings instead of fixed thresholds.** The unit-sensor
@@ -349,8 +366,20 @@ thresholds. Existing outdoor fallback can still request operation after release.
 Choose emergency setpoints that allow the unit to reach the guard's release
 temperature if customizing the thresholds.
 
-Indoor guard requests take precedence over conflicting outdoor requests. The
-selected HVAC mode, OFF setting, emergency enable setting, and minimum cycle
+When an outdoor sensor is configured, the unit's reading is trusted only where
+it is plausible: it can request cooling only at 65°F outdoor or warmer, and
+heating only at 80°F outdoor or cooler. A unit that was heating keeps reading
+high from its warm coil after it stops, so on a mild or cold day that reading is
+ignored and the outdoor thresholds decide. Without an outdoor sensor the guard
+works as described above.
+
+For the first 2 minutes after the integration starts, an unavailable room
+sensor does not trigger the emergency fallback, since sensors from other
+integrations can take a few seconds to load; the downstream is left unchanged.
+A stale or stuck sensor is not delayed.
+
+Within those limits, indoor guard requests take precedence over conflicting
+outdoor requests. The selected HVAC mode, OFF setting, emergency enable setting, and minimum cycle
 time are respected. If the required mode is not enabled, the opposite mode is
 not commanded. A reversal stops the opposite operation before waiting for the
 minimum cycle time. Normal room-sensor control resumes when that sensor is

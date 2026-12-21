@@ -135,10 +135,22 @@ CYCLE_HISTORY = 4
 COMMAND_RETRY_BASE_S = 30
 COMMAND_RETRY_MAX_S = 300
 COMMAND_TIMEOUT_S = 30
-# A device may report its setpoint rounded to whole degrees (or 0.5 °C) even
-# when it advertises a finer step, so a numeric setpoint within this many
-# degrees of the request counts as confirmed.
-SETPOINT_CONFIRM_TOLERANCE = 0.5
+# A device may report its setpoint rounded to whole degrees even when it
+# advertises a finer step, and a unit that stores its setpoint in 0.5 °C steps
+# lands up to 1 °F either side of a °F request (80 → 26.5 °C → 79.7, shown as
+# 79). A numeric setpoint within this many degrees of the request counts as
+# confirmed.
+SETPOINT_CONFIRM_TOLERANCE = 1.0
+# After the integration starts, a room sensor whose integration has not loaded
+# yet reads unavailable for a few seconds. Do not treat that as a lost sensor.
+EMERGENCY_STARTUP_GRACE_S = 120
+# The unit's own reading is a poor indoor guard when the outdoor temperature
+# makes the requested mode implausible: a unit that was heating reads high from
+# its warm coil long after it stops. With an outdoor reading, the indoor guard
+# may cool only at or above this outdoor temperature, and heat only at or below
+# the second one.
+EMERGENCY_GUARD_COOL_MIN_OUTDOOR = 65.0
+EMERGENCY_GUARD_HEAT_MAX_OUTDOOR = 80.0
 # Setpoint writes that never confirm stop after this many attempts; a new
 # desired value starts over. Mode changes keep retrying, since a unit left off
 # matters, but a setpoint that lands a fraction off does not.
@@ -384,6 +396,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         # the install, not the room dynamics.
         self._ds_bias_ema: float | None = None
         self._stall_settings = _build_stall_settings(cfg)
+        self._started_at: datetime | None = None
         self._bias_comp = BiasCompensator(self._stall_settings)
         self._fan_stall = FanStallBoost(self._stall_settings)
 
@@ -405,6 +418,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        self._started_at = dt_util.utcnow()
 
         last_state = await self.async_get_last_state()
         if last_state is not None:
@@ -909,6 +923,19 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                     if stuck_age > self._room_sensor_stuck_s:
                         sensor_issue = f"stuck (value unchanged for >{self._room_sensor_stuck_s // 3600}h)"
 
+        if sensor_issue == "unavailable" and self._started_at is not None:
+            since_start = (dt_util.utcnow() - self._started_at).total_seconds()
+            if 0 <= since_start < EMERGENCY_STARTUP_GRACE_S:
+                # Sensors load in any order after a restart; leave the
+                # downstream as it is until the room sensor has had a chance.
+                self._decision_reason = (
+                    f"Waiting for room sensor {self._source_temp} after startup "
+                    f"({EMERGENCY_STARTUP_GRACE_S - int(since_start)}s before "
+                    "emergency fallback); downstream unchanged."
+                )
+                self.async_write_ha_state()
+                return
+
         if sensor_issue is not None:
             self._recovery.reset("room sensor " + sensor_issue)
             self._thermal_learner.reset_observation()
@@ -1263,6 +1290,28 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         desired: HVACMode | None = None
         guard_mode = self._indoor_emergency_guard(ds_state)
         trigger = ""
+        if (
+            guard_mode is not None
+            and outdoor_temp is not None
+            and math.isfinite(outdoor_temp)
+            and (
+                (
+                    guard_mode == HVACMode.COOL
+                    and outdoor_temp < EMERGENCY_GUARD_COOL_MIN_OUTDOOR
+                )
+                or (
+                    guard_mode == HVACMode.HEAT
+                    and outdoor_temp > EMERGENCY_GUARD_HEAT_MAX_OUTDOOR
+                )
+            )
+        ):
+            # The unit's reading disagrees with the weather (e.g. a warm coil
+            # after heating); fall back to the outdoor thresholds alone.
+            trigger = (
+                f"unit indoor reading ignored ({guard_mode.value} implausible at "
+                f"{outdoor_temp:.1f}°F outdoor); "
+            )
+            guard_mode = None
         if guard_mode is not None:
             # An indoor guard takes priority even if the outdoor sensor disagrees.
             # Never command the opposite mode when the selected mode forbids it.
@@ -1279,7 +1328,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                 desired = HVACMode.HEAT
             elif allow_cool and outdoor_temp > self._emergency_cool_above:
                 desired = HVACMode.COOL
-            trigger = f"outdoor fallback ({outdoor_temp:.1f}°F)"
+            trigger += f"outdoor fallback ({outdoor_temp:.1f}°F)"
 
         if desired is None:
             if not was_emergency:
