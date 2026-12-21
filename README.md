@@ -4,6 +4,17 @@ A Home Assistant custom integration that wraps a "dumb" climate device (such as 
 
 Each virtual climate device pairs one room sensor with one downstream climate entity and runs its own control loop, so you can get tight room-level behavior out of equipment that would otherwise let temperature drift or idle its indoor fan 24/7.
 
+## v0.14.0 — step the fan up when the setpoint has nothing left
+
+- **Fan step-up on a stall.** When the pushed setpoint can rise no further
+  (the unit-sensor correction is engaged and fully applied with recovery at
+  its maximum, or the setpoint is at the unit's limit) and the room stays at
+  least 0.5°F short of target, gaining under 0.3°F in 30 minutes, the fan goes
+  one level above what the fan tiers pick. Each further 10 minutes without
+  progress adds another level, up to the highest non-turbo mode. It drops back
+  to the normal tier when the room reaches target or the unit stops. The fan
+  tier thresholds are unchanged. See [Fan step-up](#fan-step-up).
+
 ## v0.13.0 — correct for a unit sensor that reads the wrong temperature
 
 - **Unit-sensor correction.** A wall unit regulates its own sensor, which in
@@ -105,6 +116,19 @@ The controller corrects for this, but only on a unit that has shown the problem:
 
 The `downstream_sensor_bias` attribute remains the fast diagnostic average; `unit_bias_compensation` shows the filtered estimate, whether the correction is engaged, and the value applied, per mode.
 
+### Fan step-up
+
+The fan tiers pick the fan speed from the room's error, so a room that sits just under 1°F short stays on the lowest tier. On a unit whose setpoint is already spent, that can hold the room short all night: with the unit-sensor correction at its cap and recovery at its maximum, a room can sit about 1°F under target from evening to morning in cold weather with the fan on low the whole time.
+
+When the setpoint has nothing left to give, the controller uses airflow instead:
+
+- **When.** The unit is running (heat or cool, after the start settle), the room is at least 0.5°F short of target, and the setpoint can rise no further. "Can rise no further" means the unit-sensor correction is engaged and fully applied (or above what it now wants) with recovery within 0.5°F of its maximum, or the setpoint is at the unit's min/max.
+- **How fast.** The first step comes after 30 minutes in which the room gains less than 0.3°F; a normal start, where the room can sit still or dip before it climbs, rides that out. Each further 10 minutes without that much progress adds another level. The wait follows the room alone: if the setpoint is briefly not spent (recovery or the correction still moving), the step waits for it rather than starting over. Progress of 0.3°F restarts the wait, and a room that is under 0.5°F short keeps its level without stepping further.
+- **How far.** Up to the highest fan tier that is not turbo. A level added on top of the natural tier stays put when the error crosses a tier boundary, so the fan does not flicker.
+- **Until.** The room reaches target, the controller stops or idles, or updates stop for 5 minutes. A defrost holds the level and restarts the wait afterwards. The post-defrost fan boost and the temporary fan limit still apply. The level is not saved, so a restart or options change starts the wait over.
+
+`fan_stall_boost` shows the current level and why, and the decision reason includes a "Stall fan step" note while it is watching or active.
+
 ### Ease off instead of stopping in extreme weather
 
 When the outdoor temperature is below the **ease-off heat threshold** (default 40°F) or above the **ease-off cool threshold** (default 90°F), a unit needs long runs just to hold target. Stopping at target then only starts a sawtooth: the room can fall most of a degree within 10 minutes of every stop. So when a cycle reaches target in that weather, the controller eases off instead of stopping: it cuts the setpoint offset to 1°F and drops to the lowest fan tier. If the room falls back below target, normal demand resumes.
@@ -148,6 +172,7 @@ Control estimates and diagnostics are exposed as entity attributes:
 | `downstream_sensor_bias` | Smoothed delta between minisplit sensor and room sensor |
 | `downstream_sensor_stale` | True when the minisplit sensor has frozen |
 | `unit_bias_compensation` | Per mode: filtered unit-sensor bias `estimate`, whether the correction is `engaged`, and the `applied` setpoint correction |
+| `fan_stall_boost` | Fan levels added above the natural tier because the room stalled with the setpoint spent (`level`, as applied now; `episode_level`, the most reached in this stall), and why (`reason`) |
 | `downstream_sensor_age_s` | Seconds since the minisplit sensor last reported a new value |
 | `recent_heat_starts` / `recent_cool_starts` | Recent cycle start timestamps for diagnostics |
 | `defrost` | Defrost window `phase` (`defrost`, `recovery` or none), detection `source`, `count_since_restart`, `last_started`, `last_ended`, `fan_boost_active` |

@@ -79,7 +79,7 @@ for attr in (
 ):
     NS["ATTR_" + attr] = attr.lower()
 for name in (
-    "BiasCompensator",
+    "BiasCompensator", "FanStallBoost",
     "DefrostTracker",
     "EASE_OFF_OFFSET",
     "EaseOff",

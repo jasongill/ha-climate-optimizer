@@ -106,6 +106,7 @@ from .control import (
     BiasCompensator,
     DefrostTracker,
     EaseOff,
+    FanStallBoost,
     RecoveryCompensator,
     ThermalLearner,
     TemperatureTracker,
@@ -345,6 +346,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         # the install, not the room dynamics.
         self._ds_bias_ema: float | None = None
         self._bias_comp = BiasCompensator()
+        self._fan_stall = FanStallBoost()
 
         # Staleness tracking for the downstream sensor — many minisplit
         # platforms only refresh on write events, so we have to detect
@@ -667,6 +669,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             ),
             "downstream_sensor_stale": self._ds_stale,
             "unit_bias_compensation": self._bias_comp.as_dict(),
+            "fan_stall_boost": self._fan_stall.as_dict(),
             "downstream_sensor_age_s": (
                 int((dt_util.utcnow() - self._ds_last_change_at).total_seconds())
                 if self._ds_last_change_at
@@ -1094,6 +1097,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                 self._last_error = 0.0
                 self._last_pushed_setpoint = None
                 self._last_fan_tier = None
+                self._fan_stall.reset("stopped")
                 self._decision_reason = (
                     f"{transition_reason or 'Stopped'}. "
                     f"Will settle for {self._settling_time}s."
@@ -1107,6 +1111,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             self._last_error = 0.0
             self._last_pushed_setpoint = None
             self._last_fan_tier = None
+            self._fan_stall.reset("off")
             await self._async_stop_downstream()
             if ds_state.state != "off":
                 self._decision_reason = (
@@ -1416,12 +1421,39 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         available_fan = ds_state.attributes.get(ATTR_FAN_MODES) or []
 
         fan_boost = not defrost_hold and not easing and self._defrost.fan_boost(now)
+        fan_error = 0.0 if easing else error
+        # When the setpoint can rise no further and the room has stalled short
+        # of target, airflow is the remaining lever: step the fan up, never
+        # into turbo. The push is spent when the engaged unit-sensor correction
+        # is fully applied with recovery within 0.5°F of its maximum (it moves
+        # in small steps with room progress), or at the unit limit.
+        at_limit = setpoint >= ds_max if mode == HVACMode.HEAT else setpoint <= ds_min
+        push_exhausted = not easing and (
+            at_limit
+            or (
+                self._bias_comp.exhausted(mode.value)
+                and self._recovery.applied >= self._recovery_max_offset - 0.5
+            )
+        )
+        stall_level = self._fan_stall.update(
+            now,
+            mode=mode.value,
+            room=room_temp,
+            target=target,
+            push_exhausted=push_exhausted,
+            running=(
+                ds_state.state == mode.value
+                and self._start_settle_remaining_s() == 0
+            ),
+            hold=defrost_hold,
+            max_level=self._fan_steps_below_turbo(fan_error, available_fan),
+        )
         # Easing off runs the lowest tier: the room is at target and the aim
         # is the gentlest continuous output, not recovery.
         fan_mode = self._pick_fan_mode(
-            0.0 if easing else error,
+            fan_error,
             available_fan,
-            tier_bump=1 if fan_boost else 0,
+            tier_bump=max(1 if fan_boost else 0, stall_level),
         )
         drive_key = (
             mode,
@@ -1489,6 +1521,8 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             limit_note += f" Unit defrost ({stage}): {held}."
         elif fan_boost:
             limit_note += " Post-defrost fan boost (+1 tier)."
+        if stall_level or self._fan_stall.reason.startswith("watching"):
+            limit_note += f" Stall fan step +{stall_level} ({self._fan_stall.reason})."
         if easing:
             limit_note += (
                 " Easing off (extreme outdoor temperature): reduced offset and"
@@ -1739,6 +1773,20 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         if requested not in ranked:
             return limit
         return ranked[min(ranked.index(requested), ranked.index(limit))]
+
+    def _fan_steps_below_turbo(self, error: float, available: list[str]) -> int:
+        """Return how many distinct tier modes sit above the natural one, short of turbo."""
+        usable = [t for t in self._fan_tiers if t["fan_mode"] in available]
+        if not usable:
+            return 0
+        modes = list(dict.fromkeys(t["fan_mode"] for t in usable))
+        natural = self._pick_fan_mode(error, available)
+        if natural not in modes:
+            return 0
+        top = max(
+            (i for i, m in enumerate(modes) if m.lower() != "turbo"), default=-1
+        )
+        return max(0, top - modes.index(natural))
 
     def _pick_fan_mode(
         self, error: float, available: list[str], tier_bump: int = 0

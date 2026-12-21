@@ -740,6 +740,7 @@ class _ModeBias:
         self.pinned_room = 0.0
         self.changed_at: datetime | None = None
         self.last_update: datetime | None = None
+        self.wanted = 0.0
 
 
 class BiasCompensator:
@@ -820,6 +821,7 @@ class BiasCompensator:
         wanted = 0.0
         if state.estimate is not None:
             wanted = max(0.0, min(BIAS_COMP_MAX, direction * state.estimate))
+        state.wanted = wanted
 
         if not state.engaged:
             pinned = (
@@ -868,6 +870,17 @@ class BiasCompensator:
         self.reason = "engaged"
         return direction * state.applied
 
+    def exhausted(self, mode: str) -> bool:
+        """Return whether the engaged correction has nothing more to add.
+
+        True when it is engaged and already within the hysteresis of what it
+        wants, including when what it wants is held at the cap.
+        """
+        state = self._modes.get(mode)
+        if state is None or not state.engaged:
+            return False
+        return state.wanted - state.applied < BIAS_HYSTERESIS
+
     def as_dict(self) -> dict[str, Any]:
         """Return restart-safe, attribute-friendly state."""
         return {
@@ -908,3 +921,151 @@ class BiasCompensator:
             state.estimate = estimate
             state.engaged = item.get("engaged") is True
             state.applied = applied if state.engaged else 0.0
+
+
+FAN_STALL_SHORTFALL = 0.5
+FAN_STALL_FIRST_AFTER = timedelta(minutes=30)
+FAN_STALL_AFTER = timedelta(minutes=10)
+FAN_STALL_MAX_PROGRESS = 0.3
+FAN_STALL_GAP = timedelta(minutes=5)
+
+
+class FanStallBoost:
+    """Step the fan up when the room stalls short of target at full push.
+
+    When the pushed setpoint can rise no further (the unit-sensor correction
+    is engaged and fully applied, or above what it now wants, with recovery
+    near its maximum; or the setpoint is at the unit's limit), the only lever
+    left is airflow. If the room stays at least half a degree short of target
+    and gains less than 0.3 degrees over thirty minutes while the unit runs,
+    and the setpoint is spent at that point, the fan goes one level above
+    what the fan tiers pick. Thirty minutes rides out a normal start, where
+    the room can sit still or dip before it climbs. The wait follows the room
+    alone: a setpoint that is briefly not spent delays a step but does not
+    restart it. Each further ten minutes without that much progress adds
+    another level, up to the caller's limit (the highest non-turbo mode).
+
+    A level is kept until the room reaches target or updates stop for five
+    minutes; the controller also resets it when it stops or idles. A defrost
+    holds it and restarts the wait afterwards, and a tick where the unit is
+    not running applies no step but keeps the level.
+    """
+
+    def __init__(self) -> None:
+        self.level = 0
+        self.applied = 0
+        self.reason = "idle"
+        self._mode: str | None = None
+        self._watch_since: datetime | None = None
+        self._watch_room = 0.0
+        self._last_update: datetime | None = None
+
+    def reset(self, reason: str) -> None:
+        self.level = 0
+        self.applied = 0
+        self.reason = reason
+        self._mode = None
+        self._watch_since = None
+
+    def update(
+        self,
+        now: datetime,
+        *,
+        mode: str,
+        room: float,
+        target: float,
+        push_exhausted: bool,
+        running: bool,
+        hold: bool,
+        max_level: int,
+    ) -> int:
+        """Consume one observation; return the number of fan levels to add."""
+        if self._last_update is not None and (
+            now < self._last_update or now - self._last_update > FAN_STALL_GAP
+        ):
+            self.reset("restarted after a gap")
+        self._last_update = now
+        if mode not in ("heat", "cool") or not math.isfinite(room):
+            self.reset("not heating or cooling")
+            return self._applied(0)
+        if mode != self._mode:
+            self.reset("mode changed")
+            self._mode = mode
+        direction = _mode_direction(mode)
+        shortfall = (target - room) * direction
+        if shortfall <= 0:
+            self.reset("room at target")
+            self._mode = mode
+            return self._applied(0)
+        # The stored level is the most ever needed this episode. What is
+        # applied is limited by how far the natural tier sits below the top,
+        # which shifts as the error crosses a tier boundary; clamping the
+        # stored level there would drop the fan back each time.
+        max_level = max(0, max_level)
+        if hold:
+            self._watch_since = None
+            self.reason = "holding through defrost"
+            return self._applied(min(self.level, max_level))
+        if not running:
+            # A start settle or a single odd report; real stops reset this
+            # explicitly (controller stop or idle) or through the update gap.
+            self._watch_since = None
+            self.reason = "paused: unit not running in this mode"
+            return self._applied(0)
+        if shortfall < FAN_STALL_SHORTFALL:
+            self._watch_since = None
+            self.reason = (
+                f"holding +{self.level} until target" if self.level else "not stalled"
+            )
+            return self._applied(min(self.level, max_level))
+        # The stall clock follows the room alone, so a setpoint that briefly
+        # dips below its limit (recovery or the correction moving by a few
+        # tenths) pauses a step instead of restarting the wait.
+        if self._watch_since is None or (
+            (room - self._watch_room) * direction >= FAN_STALL_MAX_PROGRESS
+        ):
+            self._watch_since = now
+            self._watch_room = room
+            self.reason = (
+                f"holding +{self.level}; watching for a stall"
+                if self.level
+                else "watching: room short of target and not gaining"
+            )
+            return self._applied(min(self.level, max_level))
+        dwell = FAN_STALL_AFTER if self.level else FAN_STALL_FIRST_AFTER
+        if not push_exhausted:
+            self.reason = (
+                f"holding +{self.level}; " if self.level else "watching: "
+            ) + "room not gaining, but the setpoint can still rise"
+            return self._applied(min(self.level, max_level))
+        if now - self._watch_since >= dwell:
+            if min(self.level, max_level) < max_level:
+                self.level = min(self.level, max_level) + 1
+                self.reason = (
+                    f"stepped up to +{self.level}: room stalled "
+                    f"{shortfall:.1f}°F short with the setpoint at its limit"
+                )
+            else:
+                self.reason = (
+                    f"at +{self.level}, the highest non-turbo fan; still stalled"
+                )
+            self._watch_since = now
+            self._watch_room = room
+        else:
+            self.reason = (
+                f"holding +{self.level}; watching for a stall"
+                if self.level
+                else "watching: room short of target with the setpoint at its limit"
+            )
+        return self._applied(min(self.level, max_level))
+
+    def _applied(self, value: int) -> int:
+        self.applied = value
+        return value
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.applied,
+            "episode_level": self.level,
+            "reason": self.reason,
+        }
