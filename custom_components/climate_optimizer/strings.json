@@ -29,7 +29,8 @@
         "menu_options": {
           "targets": "Targets & Area",
           "fan_limit": "Temporary Fan Limit",
-          "advanced": "Advanced Settings"
+          "advanced": "Advanced Settings",
+          "stall_tuning": "Stall Correction & Fan Step-up"
         }
       },
       "targets": {
@@ -84,6 +85,34 @@
           "emergency_fan_mode": "Emergency fan mode",
           "recovery_max_offset": "Maximum additional recovery offset (\u00b0F; 0 disables, up to 6)",
           "recovery_delay": "Time without meaningful room recovery before boosting (minutes)"
+        }
+      },
+      "stall_tuning": {
+        "title": "Stall correction & fan step-up",
+        "description": "Thresholds for the unit-sensor correction (adds the unit's measured sensor bias to the pushed setpoint once the room has stalled with the unit at its own setpoint) and the fan step-up (raises the fan when the room stalls with the setpoint spent). The defaults suit most units. Temperatures are in the room sensor's degrees; times in minutes.",
+        "data": {
+          "bias_cap": "Maximum unit-sensor correction (\u00b0; 0 disables, up to 19.5)",
+          "bias_fast_shortfall": "Fast rule: switch on when the room is at least this far short (\u00b0)",
+          "bias_fast_minutes": "Fast rule: \u2026for this long (minutes)",
+          "bias_slow_shortfall": "Slow rule: switch on when the room is at least this far short (\u00b0)",
+          "bias_slow_minutes": "Slow rule: \u2026for this long (minutes)",
+          "stall_min_gain": "Progress that counts as not stalled: a room gain of at least (\u00b0)",
+          "fan_step_enable": "Step the fan up when the room stalls with the setpoint spent",
+          "fan_step_shortfall": "Fan step-up: only when the room is at least this far short (\u00b0)",
+          "fan_step_first_minutes": "Fan step-up: stalled time before the first step (minutes)",
+          "fan_step_next_minutes": "Fan step-up: stalled time before each further step (minutes)"
+        },
+        "data_description": {
+          "bias_cap": "Default 18. Raise it only if a unit's measured bias (unit_bias_compensation estimate) is higher; the downstream min/max still clamps the setpoint.",
+          "bias_fast_shortfall": "Default 1.0. The unit must also read within 1\u00b0 of its own setpoint and the room must not be gaining.",
+          "bias_fast_minutes": "Default 10.",
+          "bias_slow_shortfall": "Default 0.5. Catches a room that sits just under a degree short for a long time. Set it equal to the fast shortfall to rely on the fast rule only.",
+          "bias_slow_minutes": "Default 30. Keep this longer than a normal start, so a brief dip near target never switches the correction on.",
+          "stall_min_gain": "Default 0.3. Used by both the correction and the fan step-up; any gain of this much restarts their wait.",
+          "fan_step_enable": "Default on.",
+          "fan_step_shortfall": "Default 0.5.",
+          "fan_step_first_minutes": "Default 30. Long enough to ride out a normal start.",
+          "fan_step_next_minutes": "Default 10. The fan never steps into turbo."
         }
       }
     },

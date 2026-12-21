@@ -4,6 +4,16 @@ A Home Assistant custom integration that wraps a "dumb" climate device (such as 
 
 Each virtual climate device pairs one room sensor with one downstream climate entity and runs its own control loop, so you can get tight room-level behavior out of equipment that would otherwise let temperature drift or idle its indoor fan 24/7.
 
+## v0.16.0 — stall tuning in the options
+
+- **Per-device settings instead of fixed thresholds.** The unit-sensor
+  correction and the fan step-up thresholds are now options on each device,
+  under **Configure → Stall Correction & Fan Step-up**: the correction's cap,
+  its fast and slow switch-on rules, the room gain that counts as progress,
+  and the fan step-up's on/off switch, shortfall and waits. The defaults are
+  the v0.15.0 behaviour, so nothing changes unless you edit them. See
+  [Stall correction & fan step-up settings](#options-configure--stall-correction--fan-step-up).
+
 ## v0.15.0 — a larger unit-sensor correction that switches on sooner
 
 - **Higher cap.** The unit-sensor correction is now capped at 18°F instead of
@@ -124,8 +134,10 @@ The controller corrects for this, but only on a unit that has shown the problem:
 
 - The bias is the median of the unit-minus-room difference over the last 30 minutes, using only readings taken while the unit reports heating (or cooling), after the start settle, outside a defrost window, and not stale. Readings more than 20°F off are discarded.
 - Only the demand-increasing side is used: a unit reading high in heat, or low in cool. Heat and cool are tracked separately.
-- The correction is capped at 18°F (readings more than 20°F off are discarded as glitches), ignores changes under 0.5°F, and moves at most 1°F every 10 minutes. The downstream min/max clamp still applies, and the controller still stops at the room target.
+- The correction is capped at 18°F by default (readings more than 20°F off are discarded as glitches), ignores changes under 0.5°F, and moves at most 1°F every 10 minutes. The downstream min/max clamp still applies, and the controller still stops at the room target.
 - It is saved in the entity's state, so a restart or options change does not drop it.
+
+The switch-on rules, the gain that counts as progress, and the cap are per-device settings; see [Stall correction & fan step-up settings](#options-configure--stall-correction--fan-step-up). The values above are the defaults.
 
 The `downstream_sensor_bias` attribute remains the fast diagnostic average; `unit_bias_compensation` shows the filtered estimate, whether the correction is engaged, and the value applied, per mode.
 
@@ -139,6 +151,8 @@ When the setpoint has nothing left to give, the controller uses airflow instead:
 - **How fast.** The first step comes after 30 minutes in which the room gains less than 0.3°F; a normal start, where the room can sit still or dip before it climbs, rides that out. Each further 10 minutes without that much progress adds another level. The wait follows the room alone: if the setpoint is briefly not spent (recovery or the correction still moving), the step waits for it rather than starting over. Progress of 0.3°F restarts the wait, and a room that is under 0.5°F short keeps its level without stepping further.
 - **How far.** Up to the highest fan tier that is not turbo. A level added on top of the natural tier stays put when the error crosses a tier boundary, so the fan does not flicker.
 - **Until.** The room reaches target, the controller stops or idles, or updates stop for 5 minutes. A defrost holds the level and restarts the wait afterwards. The post-defrost fan boost and the temporary fan limit still apply. The level is not saved, so a restart or options change starts the wait over.
+
+The shortfall, the waits, the gain that counts as progress, and whether the step-up runs at all are per-device settings; the values above are the defaults.
 
 `fan_stall_boost` shows the current level and why, and the decision reason includes a "Stall fan step" note while it is watching or active.
 
@@ -235,6 +249,25 @@ For power users. Most installs should begin with the defaults and tune from obse
 | Emergency fan mode | Fan mode during emergency | `high` |
 
 Emergency mode respects the virtual entity's current `hvac_mode` — if you've set it to `heat_only`, it won't emergency-cool you.
+
+### Options (Configure → Stall Correction & Fan Step-up)
+
+Thresholds for the [unit-sensor correction](#unit-sensor-correction) and the [fan step-up](#fan-step-up). The defaults suit most units; change them per device only if its attributes show a reason (for example, `unit_bias_compensation` with an `estimate` above the cap, or a room that sits just short of target for hours). Temperatures are in the room sensor's degrees.
+
+| Setting | Default | Range | What it does |
+|---|---|---|---|
+| Maximum unit-sensor correction | 18 | 0–19.5 | Largest bias the correction adds to the pushed setpoint. 0 turns the correction off. The downstream min/max still clamps the setpoint. |
+| Fast rule: shortfall | 1.0 | 0.3–5 | The correction switches on when the room is at least this far short… |
+| Fast rule: minutes | 10 | 5–120 | …for this long, with the unit within 1° of its own setpoint and the room not gaining. |
+| Slow rule: shortfall | 0.5 | 0.3–5 | A second, slower rule for a room that sits just short for a long time. Set it equal to the fast shortfall to use the fast rule only. |
+| Slow rule: minutes | 30 | 10–240 | Keep this longer than a normal start, so a brief dip near target never switches the correction on. |
+| Progress that counts as not stalled | 0.3 | 0.1–2 | A room gain of at least this much restarts the wait, for both the correction and the fan step-up. |
+| Step the fan up | on | on/off | Turns the fan step-up on or off. |
+| Fan step-up: shortfall | 0.5 | 0.3–5 | Only steps when the room is at least this far short. |
+| Fan step-up: first wait | 30 | 10–240 | Stalled minutes before the first step; long enough to ride out a normal start. |
+| Fan step-up: further waits | 10 | 5–120 | Stalled minutes before each further step. The fan never steps into turbo. |
+
+Once a unit's correction has switched on, it stays on for that mode across restarts and option changes. Lowering the cap takes effect at once; to make a unit start over, set the cap to 0 and back.
 
 ### Temporary fan limit
 

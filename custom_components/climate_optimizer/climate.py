@@ -100,6 +100,18 @@ from .const import (
     DOMAIN,
     EMERGENCY_INDOOR_HYSTERESIS,
     FAN_TIER_KEYS,
+    CONF_BIAS_CAP,
+    CONF_BIAS_FAST_MINUTES,
+    CONF_BIAS_FAST_SHORTFALL,
+    CONF_BIAS_SLOW_MINUTES,
+    CONF_BIAS_SLOW_SHORTFALL,
+    CONF_FAN_STEP_ENABLE,
+    CONF_FAN_STEP_FIRST_MINUTES,
+    CONF_FAN_STEP_NEXT_MINUTES,
+    CONF_FAN_STEP_SHORTFALL,
+    CONF_STALL_MIN_GAIN,
+    DEFAULT_FAN_STEP_ENABLE,
+    STALL_TUNING_FIELDS,
 )
 from .control import (
     EASE_OFF_OFFSET,
@@ -107,6 +119,7 @@ from .control import (
     DefrostTracker,
     EaseOff,
     FanStallBoost,
+    StallSettings,
     RecoveryCompensator,
     ThermalLearner,
     TemperatureTracker,
@@ -171,6 +184,31 @@ def _as_float_attr(value: Any) -> float | None:
 def _as_float(state: State | None) -> float | None:
     """Coerce the .state of a HA State object to float."""
     return _as_float_attr(state.state if state is not None else None)
+
+
+def _build_stall_settings(cfg: dict[str, Any]) -> StallSettings:
+    """Read the stall-tuning options, clamped to their allowed ranges."""
+    values: dict[str, float] = {}
+    for key, default, low, high in STALL_TUNING_FIELDS:
+        try:
+            value = float(cfg.get(key, default))
+        except (TypeError, ValueError):
+            value = float(default)
+        if not math.isfinite(value):
+            value = float(default)
+        values[key] = min(high, max(low, value))
+    return StallSettings(
+        bias_cap=values[CONF_BIAS_CAP],
+        fast_shortfall=values[CONF_BIAS_FAST_SHORTFALL],
+        fast_after=timedelta(minutes=values[CONF_BIAS_FAST_MINUTES]),
+        slow_shortfall=values[CONF_BIAS_SLOW_SHORTFALL],
+        slow_after=timedelta(minutes=values[CONF_BIAS_SLOW_MINUTES]),
+        min_gain=values[CONF_STALL_MIN_GAIN],
+        fan_step_enabled=bool(cfg.get(CONF_FAN_STEP_ENABLE, DEFAULT_FAN_STEP_ENABLE)),
+        fan_step_shortfall=values[CONF_FAN_STEP_SHORTFALL],
+        fan_step_first_after=timedelta(minutes=values[CONF_FAN_STEP_FIRST_MINUTES]),
+        fan_step_after=timedelta(minutes=values[CONF_FAN_STEP_NEXT_MINUTES]),
+    )
 
 
 def _build_fan_tiers(cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -345,8 +383,9 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         # room sensor. Persists across cycles since it's a property of
         # the install, not the room dynamics.
         self._ds_bias_ema: float | None = None
-        self._bias_comp = BiasCompensator()
-        self._fan_stall = FanStallBoost()
+        self._stall_settings = _build_stall_settings(cfg)
+        self._bias_comp = BiasCompensator(self._stall_settings)
+        self._fan_stall = FanStallBoost(self._stall_settings)
 
         # Staleness tracking for the downstream sensor — many minisplit
         # platforms only refresh on write events, so we have to detect

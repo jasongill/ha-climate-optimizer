@@ -75,6 +75,10 @@ from .const import (
     DEFAULT_TICK_INTERVAL,
     DOMAIN,
     FAN_TIER_KEYS,
+    CONF_FAN_STEP_ENABLE,
+    CONF_STALL_MIN_GAIN,
+    DEFAULT_FAN_STEP_ENABLE,
+    STALL_TUNING_FIELDS,
 )
 
 
@@ -191,6 +195,30 @@ def _advanced_control_fields(values: dict[str, Any]) -> dict[Any, Any]:
             ),
         ): _integer(),
     }
+
+
+_STALL_INTEGER_KEYS = {
+    key for key, *_ in STALL_TUNING_FIELDS if key.endswith("_minutes")
+}
+
+
+def _stall_tuning_fields(values: dict[str, Any]) -> dict[Any, Any]:
+    """Unit-sensor correction and fan step-up thresholds."""
+    fields: dict[Any, Any] = {}
+    for key, default, low, high in STALL_TUNING_FIELDS:
+        if key in _STALL_INTEGER_KEYS:
+            validator = vol.All(vol.Coerce(int), vol.Range(min=int(low), max=int(high)))
+        else:
+            validator = vol.All(vol.Coerce(float), vol.Range(min=low, max=high))
+        fields[vol.Required(key, default=values.get(key, default))] = validator
+        if key == CONF_STALL_MIN_GAIN:
+            fields[
+                vol.Required(
+                    CONF_FAN_STEP_ENABLE,
+                    default=values.get(CONF_FAN_STEP_ENABLE, DEFAULT_FAN_STEP_ENABLE),
+                )
+            ] = bool
+    return fields
 
 
 def _validate_targets(values: dict[str, Any]) -> str | None:
@@ -405,7 +433,7 @@ class ClimateOptimizerOptionsFlow(config_entries.OptionsFlow):
         """Show links to the targets and advanced options pages."""
         return self.async_show_menu(
             step_id="init",
-            menu_options=["targets", "fan_limit", "advanced"],
+            menu_options=["targets", "fan_limit", "advanced", "stall_tuning"],
         )
 
     async def async_step_targets(
@@ -469,6 +497,19 @@ class ClimateOptimizerOptionsFlow(config_entries.OptionsFlow):
             step_id="advanced",
             data_schema=schema,
             errors=errors,
+        )
+
+    async def async_step_stall_tuning(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Unit-sensor correction and fan step-up thresholds."""
+        current = {**self.config_entry.data, **self.config_entry.options}
+        if user_input is not None:
+            merged = _merge_form_values(current, user_input)
+            return self.async_create_entry(title="", data=merged)
+        return self.async_show_form(
+            step_id="stall_tuning",
+            data_schema=vol.Schema(_stall_tuning_fields(current)),
         )
 
     async def async_step_fan_limit(

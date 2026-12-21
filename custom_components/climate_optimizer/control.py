@@ -731,6 +731,26 @@ BIAS_HYSTERESIS = 0.5
 BIAS_SLEW = 1.0
 BIAS_SLEW_INTERVAL = timedelta(minutes=10)
 BIAS_GAP = timedelta(minutes=5)
+@dataclass(frozen=True)
+class StallSettings:
+    """Per-device thresholds for the unit-sensor correction and fan step-up.
+
+    The defaults are the built-in behaviour. Shortfalls and gains are in
+    degrees of the room sensor; durations are timedeltas.
+    """
+
+    bias_cap: float = 18.0
+    fast_shortfall: float = 1.0
+    fast_after: timedelta = timedelta(minutes=10)
+    slow_shortfall: float = 0.5
+    slow_after: timedelta = timedelta(minutes=30)
+    min_gain: float = 0.3
+    fan_step_enabled: bool = True
+    fan_step_shortfall: float = 0.5
+    fan_step_first_after: timedelta = timedelta(minutes=30)
+    fan_step_after: timedelta = timedelta(minutes=10)
+
+
 _BIAS_RUNNING_ACTION = {"heat": "heating", "cool": "cooling"}
 
 
@@ -770,8 +790,9 @@ class BiasCompensator:
     engaged it moves in steps of at most a degree every ten minutes.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, settings: StallSettings | None = None) -> None:
         self._modes = {"heat": _ModeBias(), "cool": _ModeBias()}
+        self._s = settings or StallSettings()
         self.reason = "no data"
 
     def state(self, mode: str) -> _ModeBias | None:
@@ -801,6 +822,14 @@ class BiasCompensator:
         if state is None or not math.isfinite(room) or not math.isfinite(target):
             return 0.0
         direction = _mode_direction(mode)
+        if self._s.bias_cap <= 0:
+            # A zero cap turns the correction off and forgets that it engaged.
+            state.engaged = False
+            state.applied = 0.0
+            state.pinned_since = None
+            state.short_since = None
+            self.reason = "disabled"
+            return 0.0
         if state.last_update is not None and (
             now < state.last_update or now - state.last_update > BIAS_GAP
         ):
@@ -826,7 +855,7 @@ class BiasCompensator:
 
         wanted = 0.0
         if state.estimate is not None:
-            wanted = max(0.0, min(BIAS_COMP_MAX, direction * state.estimate))
+            wanted = max(0.0, min(self._s.bias_cap, direction * state.estimate))
         state.wanted = wanted
 
         if not state.engaged:
@@ -835,12 +864,12 @@ class BiasCompensator:
                 usable
                 and unit_setpoint is not None
                 and math.isfinite(unit_setpoint)
-                and shortfall >= BIAS_ENGAGE_SLOW_SHORTFALL
+                and shortfall >= min(self._s.slow_shortfall, self._s.fast_shortfall)
                 and (unit_setpoint - unit_temp) * direction
                 <= BIAS_ENGAGE_PINNED_WITHIN
             )
             if pinned and state.pinned_since is not None and (
-                (room - state.pinned_room) * direction >= BIAS_ENGAGE_MAX_PROGRESS
+                (room - state.pinned_room) * direction >= self._s.min_gain
             ):
                 # The room is recovering on its own; this is not a stall.
                 pinned = False
@@ -852,18 +881,19 @@ class BiasCompensator:
                     state.pinned_since = now
                     state.pinned_room = room
                 # The fast path needs the full degree for the whole interval.
-                if shortfall < BIAS_ENGAGE_SHORTFALL:
+                if shortfall < self._s.fast_shortfall:
                     state.short_since = None
                 elif state.short_since is None:
                     state.short_since = now
             if wanted > 0 and (
                 (
                     state.short_since is not None
-                    and now - state.short_since >= BIAS_ENGAGE_AFTER
+                    and now - state.short_since >= self._s.fast_after
                 )
                 or (
                     state.pinned_since is not None
-                    and now - state.pinned_since >= BIAS_ENGAGE_SLOW_AFTER
+                    and shortfall >= self._s.slow_shortfall
+                    and now - state.pinned_since >= self._s.slow_after
                 )
             ):
                 state.engaged = True
@@ -935,10 +965,12 @@ class BiasCompensator:
                 not math.isfinite(estimate) or abs(estimate) > BIAS_GLITCH
             ):
                 continue
-            if not math.isfinite(applied) or not 0.0 <= applied <= BIAS_COMP_MAX:
+            if not math.isfinite(applied) or not 0.0 <= applied <= BIAS_GLITCH:
                 continue
+            # A cap lowered since the state was saved takes effect at once.
+            applied = min(applied, self._s.bias_cap)
             state.estimate = estimate
-            state.engaged = item.get("engaged") is True
+            state.engaged = item.get("engaged") is True and self._s.bias_cap > 0
             state.applied = applied if state.engaged else 0.0
 
 
@@ -970,7 +1002,8 @@ class FanStallBoost:
     not running applies no step but keeps the level.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, settings: StallSettings | None = None) -> None:
+        self._s = settings or StallSettings()
         self.level = 0
         self.applied = 0
         self.reason = "idle"
@@ -1004,6 +1037,9 @@ class FanStallBoost:
         ):
             self.reset("restarted after a gap")
         self._last_update = now
+        if not self._s.fan_step_enabled:
+            self.reset("disabled")
+            return self._applied(0)
         if mode not in ("heat", "cool") or not math.isfinite(room):
             self.reset("not heating or cooling")
             return self._applied(0)
@@ -1031,7 +1067,7 @@ class FanStallBoost:
             self._watch_since = None
             self.reason = "paused: unit not running in this mode"
             return self._applied(0)
-        if shortfall < FAN_STALL_SHORTFALL:
+        if shortfall < self._s.fan_step_shortfall:
             self._watch_since = None
             self.reason = (
                 f"holding +{self.level} until target" if self.level else "not stalled"
@@ -1041,7 +1077,7 @@ class FanStallBoost:
         # dips below its limit (recovery or the correction moving by a few
         # tenths) pauses a step instead of restarting the wait.
         if self._watch_since is None or (
-            (room - self._watch_room) * direction >= FAN_STALL_MAX_PROGRESS
+            (room - self._watch_room) * direction >= self._s.min_gain
         ):
             self._watch_since = now
             self._watch_room = room
@@ -1051,7 +1087,7 @@ class FanStallBoost:
                 else "watching: room short of target and not gaining"
             )
             return self._applied(min(self.level, max_level))
-        dwell = FAN_STALL_AFTER if self.level else FAN_STALL_FIRST_AFTER
+        dwell = self._s.fan_step_after if self.level else self._s.fan_step_first_after
         if not push_exhausted:
             self.reason = (
                 f"holding +{self.level}; " if self.level else "watching: "
