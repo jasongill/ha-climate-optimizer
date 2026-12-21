@@ -306,6 +306,29 @@ class ThermalLearner:
         post_stop = drift.rate * drift.confidence if drift else 0.0
         return current + rate * minutes + post_stop, confidence
 
+    def learned_rate(
+        self,
+        mode: str,
+        fan_mode: str | None,
+        outdoor_temperature: float | None = None,
+    ) -> tuple[float | None, float]:
+        """Return the learned rate toward target (°F per minute) and confidence.
+
+        Prefers the outdoor-temperature bucket, then the fan mode in any
+        weather. A rate in the wrong direction counts as unknown.
+        """
+        estimate = None
+        if outdoor_temperature is not None:
+            estimate = self._rates.get(self._key(mode, fan_mode, outdoor_temperature))
+        if estimate is None:
+            estimate = self._rates.get(self._key(mode, fan_mode))
+        if estimate is None:
+            return None, 0.0
+        rate = estimate.rate * _mode_direction(mode)
+        if rate <= 0:
+            return None, 0.0
+        return rate, estimate.confidence
+
     def as_dict(self) -> dict[str, Any]:
         """Return restart-safe, Home Assistant attribute-friendly state."""
         return {
@@ -1124,3 +1147,382 @@ class FanStallBoost:
             "episode_level": self.level,
             "reason": self.reason,
         }
+
+
+# ---------------------------------------------------------------------------
+# Comfort schedule
+# ---------------------------------------------------------------------------
+
+# Early start: learned minutes to close the gap are stretched by this factor
+# and padded, so the room is at target when the comfort period begins rather
+# than still climbing.
+EARLY_START_MARGIN = 1.25
+EARLY_START_PAD = timedelta(minutes=10)
+EARLY_START_MIN_CONFIDENCE = 0.5
+# Effective heat and cool targets never come closer than this.
+SCHEDULE_MIN_TARGET_GAP = 1.0
+
+SCHEDULE_PERIOD_NONE = "none"
+SCHEDULE_PERIOD_UNAVAILABLE = "unavailable"
+SCHEDULE_PERIOD_COMFORT = "comfort"
+SCHEDULE_PERIOD_SETBACK = "setback"
+SCHEDULE_PERIOD_EARLY_START = "early_start"
+SCHEDULE_PERIOD_HOLD = "hold"
+
+
+@dataclass
+class ScheduleSettings:
+    """Comfort-schedule options; the defaults are the built-in behaviour."""
+
+    heat_setback: float = 4.0
+    cool_setback: float = 4.0
+    early_start_max: timedelta = timedelta(minutes=120)
+    # °F per minute assumed when too little has been learned (2 °F an hour).
+    fallback_rate: float = 2.0 / 60.0
+
+
+@dataclass
+class ScheduleTargets:
+    """Targets the controller should use for this tick."""
+
+    heat: float
+    cool: float
+    period: str
+    reason: str
+
+
+def parse_event_time(value: Any) -> datetime | None:
+    """Return a timezone-aware datetime from a datetime or ISO string."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+class ComfortSchedule:
+    """Turn an on/off comfort schedule into effective heat and cool targets.
+
+    While the schedule is on, the normal targets apply, or a heat_target and
+    cool_target given in the active block's data. While it is off, the targets
+    relax by the heat and cool setbacks. Before the next comfort period the
+    normal targets apply early, by as long as the room needs at its learned
+    rate (capped by early_start_max); once begun, that early start holds until
+    the period starts so a warming room does not cut it short. A manual change
+    outside plain comfort hours is a hold that lasts until the schedule next
+    changes. Without a usable schedule the normal targets apply.
+    """
+
+    def __init__(self, settings: ScheduleSettings | None = None) -> None:
+        self._s = settings or ScheduleSettings()
+        self.hold: dict[str, Any] | None = None
+        self.early_start_for: datetime | None = None
+        self.planned_start: datetime | None = None
+        self.period = SCHEDULE_PERIOD_NONE
+        self.reason = "no comfort schedule"
+
+    def set_hold(
+        self,
+        heat: float,
+        cool: float,
+        *,
+        schedule_state: str | None,
+        next_event: datetime | None,
+    ) -> None:
+        """Hold manually chosen targets until the schedule next changes."""
+        self.hold = {
+            "heat": float(heat),
+            "cool": float(cool),
+            "state": schedule_state,
+            "until": next_event,
+        }
+
+    def clear_hold(self) -> None:
+        self.hold = None
+
+    def resolve(
+        self,
+        now: datetime,
+        *,
+        schedule_state: str | None,
+        next_event: datetime | None,
+        block_heat: float | None,
+        block_cool: float | None,
+        base_heat: float,
+        base_cool: float,
+        room: float | None,
+        rates: dict[str, tuple[float | None, float]],
+        allow_heat: bool,
+        allow_cool: bool,
+    ) -> ScheduleTargets:
+        """Return this tick's targets and remember why."""
+        self.planned_start = None
+        if schedule_state not in ("on", "off"):
+            self.early_start_for = None
+            self.period = SCHEDULE_PERIOD_UNAVAILABLE
+            self.reason = "comfort schedule unavailable; normal targets"
+            return self._result(base_heat, base_cool)
+
+        hold = self.hold
+        if hold is not None:
+            until = hold.get("until")
+            if hold.get("state") != schedule_state or (
+                until is not None and now >= until
+            ):
+                self.hold = None
+
+        if schedule_state == "on":
+            self.early_start_for = None
+            heat = block_heat if block_heat is not None else base_heat
+            cool = block_cool if block_cool is not None else base_cool
+            self.period = SCHEDULE_PERIOD_COMFORT
+            self.reason = (
+                "comfort period (targets from the schedule block)"
+                if block_heat is not None or block_cool is not None
+                else "comfort period"
+            )
+        else:
+            heat = base_heat - self._s.heat_setback
+            cool = base_cool + self._s.cool_setback
+            self.period = SCHEDULE_PERIOD_SETBACK
+            self.reason = "outside comfort hours; setback targets"
+            if self.early_start_for is not None and (
+                next_event != self.early_start_for or now >= self.early_start_for
+            ):
+                self.early_start_for = None
+            if (
+                self.early_start_for is None
+                and next_event is not None
+                and now < next_event
+                and self._s.early_start_max > timedelta(0)
+            ):
+                lead = self._lead_time(
+                    base_heat, base_cool, room, rates, allow_heat, allow_cool
+                )
+                if lead > timedelta(0):
+                    self.planned_start = next_event - lead
+                    if now >= self.planned_start:
+                        self.early_start_for = next_event
+            if self.early_start_for is not None:
+                heat, cool = base_heat, base_cool
+                self.period = SCHEDULE_PERIOD_EARLY_START
+                self.reason = (
+                    "early start for the comfort period at "
+                    f"{self.early_start_for.isoformat()}"
+                )
+
+        if self.hold is not None:
+            heat, cool = self.hold["heat"], self.hold["cool"]
+            self.period = SCHEDULE_PERIOD_HOLD
+            until = self.hold.get("until")
+            self.reason = (
+                f"manual hold until {until.isoformat()}"
+                if until is not None
+                else "manual hold until the schedule changes"
+            )
+        return self._result(heat, cool)
+
+    def _lead_time(
+        self,
+        base_heat: float,
+        base_cool: float,
+        room: float | None,
+        rates: dict[str, tuple[float | None, float]],
+        allow_heat: bool,
+        allow_cool: bool,
+    ) -> timedelta:
+        if room is None or not math.isfinite(room):
+            return timedelta(0)
+        gaps = []
+        if allow_heat and base_heat - room > 0:
+            gaps.append(("heat", base_heat - room))
+        if allow_cool and room - base_cool > 0:
+            gaps.append(("cool", room - base_cool))
+        lead = timedelta(0)
+        for mode, gap in gaps:
+            rate, confidence = rates.get(mode, (None, 0.0))
+            if rate is None or rate <= 0 or confidence < EARLY_START_MIN_CONFIDENCE:
+                rate = self._s.fallback_rate
+            minutes = gap / rate * EARLY_START_MARGIN
+            lead = max(lead, timedelta(minutes=minutes) + EARLY_START_PAD)
+        return min(lead, self._s.early_start_max)
+
+    def _result(self, heat: float, cool: float) -> ScheduleTargets:
+        if cool < heat + SCHEDULE_MIN_TARGET_GAP:
+            cool = heat + SCHEDULE_MIN_TARGET_GAP
+        return ScheduleTargets(heat, cool, self.period, self.reason)
+
+    def as_dict(self) -> dict[str, Any]:
+        hold = None
+        if self.hold is not None:
+            hold = {
+                "heat": self.hold["heat"],
+                "cool": self.hold["cool"],
+                "state": self.hold.get("state"),
+                "until": _iso(self.hold.get("until")),
+            }
+        return {
+            "period": self.period,
+            "reason": self.reason,
+            "hold": hold,
+            "early_start_for": _iso(self.early_start_for),
+            "planned_early_start": _iso(self.planned_start),
+        }
+
+    def restore(self, data: Any) -> None:
+        """Restore a hold and an early start that has already begun."""
+        if not isinstance(data, dict):
+            return
+        hold = data.get("hold")
+        if isinstance(hold, dict):
+            try:
+                heat = float(hold["heat"])
+                cool = float(hold["cool"])
+            except (KeyError, TypeError, ValueError):
+                heat = cool = math.nan
+            if math.isfinite(heat) and math.isfinite(cool) and heat < cool:
+                self.hold = {
+                    "heat": heat,
+                    "cool": cool,
+                    "state": hold.get("state"),
+                    "until": parse_event_time(hold.get("until")),
+                }
+        self.early_start_for = parse_event_time(data.get("early_start_for"))
+
+
+# ---------------------------------------------------------------------------
+# Quiet fan hours
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class QuietSettings:
+    """Quiet-fan options; the defaults are the built-in behaviour."""
+
+    shortfall: float = 1.0
+    step_after: timedelta = timedelta(minutes=30)
+    min_gain: float = 0.3
+
+
+class QuietFan:
+    """Keep the fan at its quietest during quiet hours unless the room falls behind.
+
+    Level 0 is the quiet mode. If the room stays at least `shortfall` short of
+    target and gains less than `min_gain` for `step_after` while the unit runs,
+    the fan goes up one level, up to the caller's limit; each further wait
+    without that much progress adds another. Once the room is back within half
+    the shortfall, the fan comes down one level per `step_after`. A defrost
+    holds the level, a tick where the unit is not running keeps it without
+    counting, and the controller resets it when a cycle ends.
+    """
+
+    def __init__(self, settings: QuietSettings | None = None) -> None:
+        self._s = settings or QuietSettings()
+        self.level = 0
+        self.reason = "idle"
+        self._mode: str | None = None
+        self._watch_since: datetime | None = None
+        self._watch_room = 0.0
+        self._down_since: datetime | None = None
+        self._last_update: datetime | None = None
+
+    def reset(self, reason: str) -> None:
+        self.level = 0
+        self.reason = reason
+        self._mode = None
+        self._watch_since = None
+        self._down_since = None
+
+    def update(
+        self,
+        now: datetime,
+        *,
+        mode: str,
+        room: float,
+        target: float,
+        running: bool,
+        hold: bool,
+        max_level: int,
+    ) -> int:
+        """Consume one observation; return the ladder level to use."""
+        if self._last_update is not None and (
+            now < self._last_update or now - self._last_update > FAN_STALL_GAP
+        ):
+            self.reset("restarted after a gap")
+        self._last_update = now
+        if mode not in ("heat", "cool") or not math.isfinite(room):
+            self.reset("not heating or cooling")
+            return 0
+        if mode != self._mode:
+            self.reset("mode changed")
+            self._mode = mode
+        max_level = max(0, max_level)
+        self.level = min(self.level, max_level)
+        if hold:
+            self._watch_since = None
+            self._down_since = None
+            self.reason = f"holding level {self.level} through defrost"
+            return self.level
+        if not running:
+            self._watch_since = None
+            self._down_since = None
+            self.reason = f"level {self.level}; unit not running in this mode"
+            return self.level
+        direction = _mode_direction(mode)
+        shortfall = (target - room) * direction
+        if shortfall >= self._s.shortfall:
+            self._down_since = None
+            if self._watch_since is None or (
+                (room - self._watch_room) * direction >= self._s.min_gain
+            ):
+                self._watch_since = now
+                self._watch_room = room
+                self.reason = f"level {self.level}; room {shortfall:.1f}°F short, watching"
+            elif now - self._watch_since >= self._s.step_after:
+                if self.level < max_level:
+                    self.level += 1
+                    self.reason = (
+                        f"stepped up to level {self.level}: room {shortfall:.1f}°F "
+                        "short and not gaining"
+                    )
+                else:
+                    self.reason = (
+                        f"at level {self.level}, the highest allowed in quiet "
+                        "hours; still short"
+                    )
+                self._watch_since = now
+                self._watch_room = room
+            else:
+                self.reason = (
+                    f"level {self.level}; room {shortfall:.1f}°F short and not "
+                    "gaining, waiting"
+                )
+            return self.level
+        self._watch_since = None
+        if shortfall <= self._s.shortfall / 2 and self.level > 0:
+            if self._down_since is None:
+                self._down_since = now
+            if now - self._down_since >= self._s.step_after:
+                self.level -= 1
+                self._down_since = now
+                self.reason = f"stepped down to level {self.level}: room recovered"
+            else:
+                self.reason = f"level {self.level}; room recovered, stepping down soon"
+            return self.level
+        self._down_since = None
+        self.reason = f"level {self.level}" if self.level else "quietest fan"
+        return self.level
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"level": self.level, "reason": self.reason}

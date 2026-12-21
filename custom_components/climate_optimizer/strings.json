@@ -29,6 +29,7 @@
         "menu_options": {
           "targets": "Targets & Area",
           "fan_limit": "Temporary Fan Limit",
+          "schedules": "Schedules (comfort hours & quiet fan)",
           "advanced": "Advanced Settings",
           "stall_tuning": "Stall Correction & Fan Step-up"
         }
@@ -48,6 +49,34 @@
           "fan_limit_mode": "Maximum fan mode",
           "fan_limit_hours": "Duration from now (hours)",
           "fan_limit_max_hours": "Maximum duration allowed on the dashboard (hours)"
+        }
+      },
+      "schedules": {
+        "title": "Schedules",
+        "description": "Both schedules are optional; leave an entity empty to turn that feature off. Use a Schedule helper (Settings > Devices & services > Helpers > Schedule); an input_boolean or binary_sensor also works, without early start. Temperatures are in the room sensor's degrees.",
+        "data": {
+          "comfort_schedule": "Comfort schedule (on = normal targets)",
+          "schedule_heat_setback": "Outside comfort hours: lower the heat target by (\u00b0)",
+          "schedule_cool_setback": "Outside comfort hours: raise the cool target by (\u00b0)",
+          "early_start_max_minutes": "Early start: at most this many minutes before comfort hours (0 disables)",
+          "early_start_fallback_rate": "Early start: assumed rate until one is learned (\u00b0 per hour)",
+          "quiet_schedule": "Quiet fan schedule (on = quietest fan)",
+          "quiet_fan_mode": "Quiet fan mode",
+          "quiet_max_fan_mode": "Highest fan allowed during quiet hours",
+          "quiet_shortfall": "Quiet hours: raise the fan only when the room is at least this far short (\u00b0)",
+          "quiet_step_minutes": "Quiet hours: minutes without progress before each fan step (and between steps down)"
+        },
+        "data_description": {
+          "comfort_schedule": "While on, the normal heat and cool targets apply, or heat_target / cool_target set in the active block's data. While off, the setbacks apply. A thermostat change outside plain comfort hours holds until the schedule next changes.",
+          "schedule_heat_setback": "Default 4.",
+          "schedule_cool_setback": "Default 4.",
+          "early_start_max_minutes": "Default 120. The start time comes from the room's learned heating or cooling rate and the outdoor temperature.",
+          "early_start_fallback_rate": "Default 2. Used until enough has been learned for this mode and fan.",
+          "quiet_schedule": "Can be the same helper as the comfort schedule or a different one.",
+          "quiet_fan_mode": "Pick from the unit's own fan modes (for example a mute or silent mode). Empty uses the lowest tier mode.",
+          "quiet_max_fan_mode": "Empty allows up to the highest non-turbo mode.",
+          "quiet_shortfall": "Default 1.",
+          "quiet_step_minutes": "Default 30. Progress means a gain of at least the stall-tuning minimum gain."
         }
       },
       "advanced": {

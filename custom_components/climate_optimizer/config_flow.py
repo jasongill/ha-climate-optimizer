@@ -79,6 +79,17 @@ from .const import (
     CONF_STALL_MIN_GAIN,
     DEFAULT_FAN_STEP_ENABLE,
     STALL_TUNING_FIELDS,
+    CONF_COMFORT_SCHEDULE,
+    CONF_EARLY_START_FALLBACK_RATE,
+    CONF_EARLY_START_MAX_MINUTES,
+    CONF_QUIET_FAN_MODE,
+    CONF_QUIET_MAX_FAN_MODE,
+    CONF_QUIET_SCHEDULE,
+    CONF_QUIET_SHORTFALL,
+    CONF_QUIET_STEP_MINUTES,
+    CONF_SCHEDULE_COOL_SETBACK,
+    CONF_SCHEDULE_HEAT_SETBACK,
+    SCHEDULE_NUMBER_FIELDS,
 )
 
 
@@ -221,6 +232,69 @@ def _stall_tuning_fields(values: dict[str, Any]) -> dict[Any, Any]:
     return fields
 
 
+_SCHEDULE_INTEGER_KEYS = frozenset(
+    {CONF_EARLY_START_MAX_MINUTES, CONF_QUIET_STEP_MINUTES}
+)
+_SCHEDULE_ENTITY_DOMAINS = ["schedule", "input_boolean", "binary_sensor"]
+SCHEDULE_OPTIONAL_KEYS = (
+    CONF_COMFORT_SCHEDULE,
+    CONF_QUIET_SCHEDULE,
+    CONF_QUIET_FAN_MODE,
+    CONF_QUIET_MAX_FAN_MODE,
+)
+
+
+def _schedule_number(key: str, values: dict[str, Any]) -> tuple[Any, Any]:
+    for field_key, default, low, high in SCHEDULE_NUMBER_FIELDS:
+        if field_key == key:
+            break
+    else:  # pragma: no cover - programming error
+        raise KeyError(key)
+    if key in _SCHEDULE_INTEGER_KEYS:
+        validator = vol.All(vol.Coerce(int), vol.Range(min=int(low), max=int(high)))
+    else:
+        validator = vol.All(vol.Coerce(float), vol.Range(min=low, max=high))
+    return vol.Required(key, default=values.get(key, default)), validator
+
+
+def _schedule_fields(
+    values: dict[str, Any], fan_options: list[str] | None
+) -> dict[Any, Any]:
+    """Comfort schedule and quiet fan hours; both optional."""
+    fields: dict[Any, Any] = {
+        vol.Optional(
+            CONF_COMFORT_SCHEDULE,
+            description={"suggested_value": values.get(CONF_COMFORT_SCHEDULE)},
+        ): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=_SCHEDULE_ENTITY_DOMAINS)
+        ),
+    }
+    for key in (
+        CONF_SCHEDULE_HEAT_SETBACK,
+        CONF_SCHEDULE_COOL_SETBACK,
+        CONF_EARLY_START_MAX_MINUTES,
+        CONF_EARLY_START_FALLBACK_RATE,
+    ):
+        marker, validator = _schedule_number(key, values)
+        fields[marker] = validator
+    fields[
+        vol.Optional(
+            CONF_QUIET_SCHEDULE,
+            description={"suggested_value": values.get(CONF_QUIET_SCHEDULE)},
+        )
+    ] = selector.EntitySelector(
+        selector.EntitySelectorConfig(domain=_SCHEDULE_ENTITY_DOMAINS)
+    )
+    for key in (CONF_QUIET_FAN_MODE, CONF_QUIET_MAX_FAN_MODE):
+        fields[
+            vol.Optional(key, description={"suggested_value": values.get(key)})
+        ] = _fan_mode_field(fan_options)
+    for key in (CONF_QUIET_SHORTFALL, CONF_QUIET_STEP_MINUTES):
+        marker, validator = _schedule_number(key, values)
+        fields[marker] = validator
+    return fields
+
+
 def _validate_targets(values: dict[str, Any]) -> str | None:
     """Return an error key if heat/cool targets are invalid, else None."""
     heat = values.get(CONF_HEAT_TARGET, DEFAULT_HEAT_TARGET)
@@ -330,6 +404,8 @@ def _saved_fan_mode_values(data: dict[str, Any]) -> list[str]:
     values = [data.get(mode_key) for _, _, mode_key, _ in FAN_TIER_KEYS]
     values.append(data.get(CONF_EMERGENCY_FAN_MODE))
     values.append(data.get(CONF_FAN_LIMIT_MODE))
+    values.append(data.get(CONF_QUIET_FAN_MODE))
+    values.append(data.get(CONF_QUIET_MAX_FAN_MODE))
     return [v for v in values if isinstance(v, str)]
 
 
@@ -433,7 +509,13 @@ class ClimateOptimizerOptionsFlow(config_entries.OptionsFlow):
         """Show links to the targets and advanced options pages."""
         return self.async_show_menu(
             step_id="init",
-            menu_options=["targets", "fan_limit", "advanced", "stall_tuning"],
+            menu_options=[
+                "targets",
+                "fan_limit",
+                "schedules",
+                "advanced",
+                "stall_tuning",
+            ],
         )
 
     async def async_step_targets(
@@ -510,6 +592,26 @@ class ClimateOptimizerOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_form(
             step_id="stall_tuning",
             data_schema=vol.Schema(_stall_tuning_fields(current)),
+        )
+
+    async def async_step_schedules(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Comfort schedule (setbacks, early start) and quiet fan hours."""
+        current = {**self.config_entry.data, **self.config_entry.options}
+        if user_input is not None:
+            merged = _merge_form_values(
+                current, user_input, optional_keys=SCHEDULE_OPTIONAL_KEYS
+            )
+            return self.async_create_entry(title="", data=merged)
+        fan_options = _fan_mode_options(
+            self.hass,
+            current.get(CONF_DOWNSTREAM_CLIMATE),
+            _saved_fan_mode_values(current),
+        )
+        return self.async_show_form(
+            step_id="schedules",
+            data_schema=vol.Schema(_schedule_fields(current, fan_options)),
         )
 
     async def async_step_fan_limit(

@@ -112,13 +112,30 @@ from .const import (
     CONF_STALL_MIN_GAIN,
     DEFAULT_FAN_STEP_ENABLE,
     STALL_TUNING_FIELDS,
+    CONF_COMFORT_SCHEDULE,
+    CONF_EARLY_START_FALLBACK_RATE,
+    CONF_EARLY_START_MAX_MINUTES,
+    CONF_QUIET_FAN_MODE,
+    CONF_QUIET_MAX_FAN_MODE,
+    CONF_QUIET_SCHEDULE,
+    CONF_QUIET_SHORTFALL,
+    CONF_QUIET_STEP_MINUTES,
+    CONF_SCHEDULE_COOL_SETBACK,
+    CONF_SCHEDULE_HEAT_SETBACK,
+    SCHEDULE_DATA_COOL_TARGET,
+    SCHEDULE_DATA_HEAT_TARGET,
+    SCHEDULE_NUMBER_FIELDS,
 )
 from .control import (
     EASE_OFF_OFFSET,
     BiasCompensator,
+    ComfortSchedule,
     DefrostTracker,
     EaseOff,
     FanStallBoost,
+    QuietFan,
+    QuietSettings,
+    ScheduleSettings,
     StallSettings,
     RecoveryCompensator,
     ThermalLearner,
@@ -126,6 +143,7 @@ from .control import (
     confidence_aware_stop,
     ease_off_eligible,
     gentle_setpoint_offset,
+    parse_event_time,
 )
 from .fan_limit import fan_limit_signal
 
@@ -223,6 +241,47 @@ def _build_stall_settings(cfg: dict[str, Any]) -> StallSettings:
     )
 
 
+def _schedule_numbers(cfg: dict[str, Any]) -> dict[str, float]:
+    """Read the schedule options, clamped to their allowed ranges."""
+    values: dict[str, float] = {}
+    for key, default, low, high in SCHEDULE_NUMBER_FIELDS:
+        try:
+            value = float(cfg.get(key, default))
+        except (TypeError, ValueError):
+            value = float(default)
+        if not math.isfinite(value):
+            value = float(default)
+        values[key] = min(high, max(low, value))
+    return values
+
+
+def _build_schedule_settings(cfg: dict[str, Any]) -> ScheduleSettings:
+    values = _schedule_numbers(cfg)
+    return ScheduleSettings(
+        heat_setback=values[CONF_SCHEDULE_HEAT_SETBACK],
+        cool_setback=values[CONF_SCHEDULE_COOL_SETBACK],
+        early_start_max=timedelta(minutes=values[CONF_EARLY_START_MAX_MINUTES]),
+        fallback_rate=values[CONF_EARLY_START_FALLBACK_RATE] / 60.0,
+    )
+
+
+def _build_quiet_settings(cfg: dict[str, Any], min_gain: float) -> QuietSettings:
+    values = _schedule_numbers(cfg)
+    return QuietSettings(
+        shortfall=values[CONF_QUIET_SHORTFALL],
+        step_after=timedelta(minutes=values[CONF_QUIET_STEP_MINUTES]),
+        min_gain=min_gain,
+    )
+
+
+def _optional_str(cfg: dict[str, Any], key: str) -> str | None:
+    value = cfg.get(key)
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value or None
+
+
 def _build_fan_tiers(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     """Read the flat tier fields from config, sorted by ascending max_error."""
     tiers: list[dict[str, Any]] = []
@@ -293,6 +352,9 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
         self._heat_target = float(cfg.get(CONF_HEAT_TARGET, DEFAULT_HEAT_TARGET))
         self._cool_target = float(cfg.get(CONF_COOL_TARGET, DEFAULT_COOL_TARGET))
+        # The targets saved in the options, to tell an options edit from a
+        # restart when restoring.
+        self._configured_targets = [self._heat_target, self._cool_target]
         self._deadband = float(cfg.get(CONF_DEADBAND, DEFAULT_DEADBAND))
         self._offset = float(cfg.get(CONF_SETPOINT_OFFSET, DEFAULT_SETPOINT_OFFSET))
         self._recovery = RecoveryCompensator()
@@ -400,6 +462,23 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         self._bias_comp = BiasCompensator(self._stall_settings)
         self._fan_stall = FanStallBoost(self._stall_settings)
 
+        # Optional schedules. Without them the effective targets are the
+        # normal targets and the fan follows the tiers, as before.
+        self._comfort_schedule: str | None = _optional_str(cfg, CONF_COMFORT_SCHEDULE)
+        self._schedule = ComfortSchedule(_build_schedule_settings(cfg))
+        self._sched_heat = self._heat_target
+        self._sched_cool = self._cool_target
+        self._quiet_schedule: str | None = _optional_str(cfg, CONF_QUIET_SCHEDULE)
+        self._quiet_fan_mode: str | None = _optional_str(cfg, CONF_QUIET_FAN_MODE)
+        self._quiet_max_fan_mode: str | None = _optional_str(
+            cfg, CONF_QUIET_MAX_FAN_MODE
+        )
+        self._quiet = QuietFan(
+            _build_quiet_settings(cfg, self._stall_settings.min_gain)
+        )
+        self._quiet_active = False
+        self._quiet_ladder: list[str] = []
+
         # Staleness tracking for the downstream sensor — many minisplit
         # platforms only refresh on write events, so we have to detect
         # frozen values explicitly.
@@ -425,6 +504,11 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             attrs = last_state.attributes
             low = attrs.get("heat_target", attrs.get("target_temp_low"))
             high = attrs.get("cool_target", attrs.get("target_temp_high"))
+            saved = attrs.get("configured_targets")
+            if saved is not None and saved != self._configured_targets:
+                # The targets were edited in the options since the last state
+                # was saved: the new options win over the restored values.
+                low = high = None
             try:
                 if low is not None and high is not None:
                     low_f = float(low)
@@ -457,6 +541,10 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             # would let a high-reading unit stop short again.
             self._bias_comp.restore(attrs.get("unit_bias_compensation"))
             self._thermal_learner.restore(attrs.get("thermal_learning"))
+            if self._comfort_schedule:
+                self._schedule.restore(attrs.get("comfort_schedule_state"))
+
+        self._sched_heat, self._sched_cool = self._heat_target, self._cool_target
 
         tracked = [self._source_temp, self._downstream]
         if self._source_humidity:
@@ -465,6 +553,9 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             tracked.append(self._outdoor_sensor)
         if self._defrost_sensor:
             tracked.append(self._defrost_sensor)
+        for schedule in (self._comfort_schedule, self._quiet_schedule):
+            if schedule and schedule not in tracked:
+                tracked.append(schedule)
 
         self.async_on_remove(
             async_track_state_change_event(
@@ -510,9 +601,9 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
     def target_temperature(self) -> float | None:
         """Return the setpoint for the selected single-temperature mode."""
         if self._attr_hvac_mode == HVACMode.HEAT:
-            return self._heat_target
+            return self._eff_heat
         if self._attr_hvac_mode == HVACMode.COOL:
-            return self._cool_target
+            return self._eff_cool
         return None
 
     @property
@@ -527,11 +618,11 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
     @property
     def target_temperature_low(self) -> float:
-        return self._heat_target
+        return self._eff_heat
 
     @property
     def target_temperature_high(self) -> float:
-        return self._cool_target
+        return self._eff_cool
 
     @property
     def min_temp(self) -> float:
@@ -594,16 +685,16 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         if active == HVACMode.HEAT and self._defrost.active:
             phase = "defrosting" if self._defrost.phase == "defrost" else "recovering"
             return (
-                f"Heating → {self._heat_target:.0f}°F (unit {phase}; holding)",
+                f"Heating → {self._eff_heat:.0f}°F (unit {phase}; holding)",
                 "mdi:snowflake-melt",
             )
         if active in (HVACMode.HEAT, HVACMode.COOL):
             if active == HVACMode.HEAT:
-                target = self._heat_target
+                target = self._eff_heat
                 bits = [f"Heating → {target:.0f}°F"]
                 icon = "mdi:fire"
             else:
-                target = self._cool_target
+                target = self._eff_cool
                 bits = [f"Cooling → {target:.0f}°F"]
                 icon = "mdi:snowflake"
             settle_remaining = self._start_settle_remaining_s()
@@ -615,6 +706,11 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                 extras.append("easing off")
             if self._fan_limit_active():
                 extras.append(f"fan ≤ {self._fan_limit_mode_value()}")
+            if self._quiet_active and self._quiet_ladder:
+                extras.append("quiet fan")
+            period = self._schedule_label()
+            if period:
+                extras.append(period)
             if self._ds_stale:
                 extras.append("ds sensor stale")
             if extras:
@@ -625,6 +721,8 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                 icon = (
                     "mdi:speedometer-slow"
                     if extras == ["easing off"]
+                    or set(extras) <= {"easing off", "quiet fan", "setback",
+                                       "early start", "hold"}
                     else "mdi:rocket-launch"
                 )
             return " ".join(bits), icon
@@ -632,20 +730,22 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         # Idle inside the deadband — show how close we are to either edge
         # so the user can see the system is "watching" rather than asleep.
         near = 1.0
-        if room <= self._heat_target + near:
-            gap = room - self._heat_target
+        period = self._schedule_label()
+        suffix = f" ({period})" if period else ""
+        if room <= self._eff_heat + near:
+            gap = room - self._eff_heat
             return (
-                f"Idle, {gap:+.1f}°F from heat start",
+                f"Idle, {gap:+.1f}°F from heat start{suffix}",
                 "mdi:thermometer-chevron-down",
             )
-        if room >= self._cool_target - near:
-            gap = room - self._cool_target
+        if room >= self._eff_cool - near:
+            gap = room - self._eff_cool
             return (
-                f"Idle, {gap:+.1f}°F from cool start",
+                f"Idle, {gap:+.1f}°F from cool start{suffix}",
                 "mdi:thermometer-chevron-up",
             )
 
-        return "Idle", "mdi:thermometer-check"
+        return f"Idle{suffix}", "mdi:thermometer-check"
 
     @property
     def short_status(self) -> str:
@@ -661,11 +761,30 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         return {
             "short_status": status_text,
             "short_status_icon": status_icon,
-            "decision_reason": self._decision_reason,
+            "decision_reason": self._decision_reason + self._schedule_note(),
             "active_mode": self._active_mode.value if self._active_mode else None,
             "room_temperature": self._last_room_temp,
             "heat_target": self._heat_target,
             "cool_target": self._cool_target,
+            "configured_targets": list(self._configured_targets),
+            "effective_heat_target": self._eff_heat,
+            "effective_cool_target": self._eff_cool,
+            "comfort_schedule": self._comfort_schedule,
+            "comfort_schedule_state": (
+                self._schedule.as_dict() if self._comfort_schedule else None
+            ),
+            "quiet_schedule": self._quiet_schedule,
+            "quiet_fan": (
+                {
+                    "active": self._quiet_active,
+                    "fan_mode": self._quiet_fan_mode,
+                    "max_fan_mode": self._quiet_max_fan_mode,
+                    "ladder": list(self._quiet_ladder),
+                    **self._quiet.as_dict(),
+                }
+                if self._quiet_schedule
+                else None
+            ),
             "deadband": self._deadband,
             "settling_time": self._settling_time,
             "settling_remaining_seconds": self._settling_remaining_s(),
@@ -747,8 +866,8 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
         # Compute proposed targets without mutating self yet — that way an
         # invalid range leaves the entity in its previous good state.
-        new_heat = self._heat_target
-        new_cool = self._cool_target
+        new_heat = self._eff_heat
+        new_cool = self._eff_cool
         if low is not None:
             new_heat = float(low)
         if high is not None:
@@ -773,15 +892,28 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             return
 
         if (
-            new_heat != self._heat_target
-            or new_cool != self._cool_target
+            new_heat != self._eff_heat
+            or new_cool != self._eff_cool
             or (hvac_mode is not None and hvac_mode != self._attr_hvac_mode)
         ):
             self._recovery.reset("targets or mode changed")
         if hvac_mode is not None:
             self._attr_hvac_mode = hvac_mode
-        self._heat_target = new_heat
-        self._cool_target = new_cool
+        if self._schedule_overrides_base():
+            # Outside plain comfort hours a manual change is a hold until the
+            # schedule next changes; the normal targets stay as they are.
+            state = self.hass.states.get(self._comfort_schedule)
+            self._schedule.set_hold(
+                new_heat,
+                new_cool,
+                schedule_state=state.state if state is not None else None,
+                next_event=self._schedule_next_event(state),
+            )
+        else:
+            self._heat_target = new_heat
+            self._cool_target = new_cool
+        self._sched_heat = new_heat
+        self._sched_cool = new_cool
 
         self.async_write_ha_state()
         await self._async_control()
@@ -964,6 +1096,10 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         )
         now = dt_util.utcnow()
         outdoor_temp = self._outdoor_temperature()
+        self._update_effective_targets(
+            now, control_temp, outdoor_temp, allow_heat, allow_cool
+        )
+        self._quiet_active = self._quiet_on()
         expected = self._active_mode.value if self._active_mode else "off"
         if self._defrost.active:
             # Defrost and coil recovery say nothing about delivered heat.
@@ -986,33 +1122,33 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         if desired is None:
             # Idle: decide whether to start a cycle.
             settling_remaining = self._settling_remaining_s()
-            if allow_cool and control_temp > self._cool_target + self._deadband:
+            if allow_cool and control_temp > self._eff_cool + self._deadband:
                 if settling_remaining:
                     self._settle_until = None
                     self._settling_exit_reason = (
                         f"cooling demand returned at {control_temp:.1f}°F, above "
-                        f"{self._cool_target + self._deadband:.1f}°F threshold"
+                        f"{self._eff_cool + self._deadband:.1f}°F threshold"
                     )
                 desired = HVACMode.COOL
                 transition_reason = (
                     f"Starting COOL: filtered room {control_temp:.1f}°F > "
                     "cool_target + deadband "
-                    f"({self._cool_target:.1f} + {self._deadband:.1f} = "
-                    f"{self._cool_target + self._deadband:.1f}°F)"
+                    f"({self._eff_cool:.1f} + {self._deadband:.1f} = "
+                    f"{self._eff_cool + self._deadband:.1f}°F)"
                 )
-            elif allow_heat and control_temp < self._heat_target - self._deadband:
+            elif allow_heat and control_temp < self._eff_heat - self._deadband:
                 if settling_remaining:
                     self._settle_until = None
                     self._settling_exit_reason = (
                         f"heating demand returned at {control_temp:.1f}°F, below "
-                        f"{self._heat_target - self._deadband:.1f}°F threshold"
+                        f"{self._eff_heat - self._deadband:.1f}°F threshold"
                     )
                 desired = HVACMode.HEAT
                 transition_reason = (
                     f"Starting HEAT: filtered room {control_temp:.1f}°F < "
                     "heat_target − deadband "
-                    f"({self._heat_target:.1f} − {self._deadband:.1f} = "
-                    f"{self._heat_target - self._deadband:.1f}°F)"
+                    f"({self._eff_heat:.1f} − {self._deadband:.1f} = "
+                    f"{self._eff_heat - self._deadband:.1f}°F)"
                 )
             elif settling_remaining:
                 self._decision_reason = (
@@ -1022,9 +1158,9 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             else:
                 self._decision_reason = (
                     f"IDLE: filtered room {control_temp:.1f}°F is inside target band "
-                    f"{self._heat_target:.1f}–{self._cool_target:.1f}°F "
-                    f"(start thresholds <{self._heat_target - self._deadband:.1f} "
-                    f"or >{self._cool_target + self._deadband:.1f})"
+                    f"{self._eff_heat:.1f}–{self._eff_cool:.1f}°F "
+                    f"(start thresholds <{self._eff_heat - self._deadband:.1f} "
+                    f"or >{self._eff_cool + self._deadband:.1f})"
                 )
         elif desired in (HVACMode.HEAT, HVACMode.COOL):
             # Running: use trajectory-aware cutoff.  We never deliberately
@@ -1033,7 +1169,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             # The one exception is ease-off in extreme weather, which keeps
             # a gentle run going and is bounded to 0.5°F past target.
             stop_at = (
-                self._cool_target if desired == HVACMode.COOL else self._heat_target
+                self._eff_cool if desired == HVACMode.COOL else self._eff_heat
             )
             projected, self._learning_confidence = self._thermal_learner.project(
                 current=control_temp,
@@ -1164,6 +1300,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
                 self._last_pushed_setpoint = None
                 self._last_fan_tier = None
                 self._fan_stall.reset("stopped")
+                self._quiet.reset("idle")
                 self._decision_reason = (
                     f"{transition_reason or 'Stopped'}. "
                     f"Will settle for {self._settling_time}s."
@@ -1178,6 +1315,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             self._last_pushed_setpoint = None
             self._last_fan_tier = None
             self._fan_stall.reset("off")
+            self._quiet.reset("idle")
             await self._async_stop_downstream()
             if ds_state.state != "off":
                 self._decision_reason = (
@@ -1448,22 +1586,22 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
         easing = self._ease_off.active
         if mode == HVACMode.COOL:
-            error = max(0.0, room_temp - self._cool_target)
+            error = max(0.0, room_temp - self._eff_cool)
             active_offset = gentle_setpoint_offset(error, self._offset)
             if easing:
                 active_offset = min(active_offset, EASE_OFF_OFFSET)
-            raw_setpoint = self._cool_target - active_offset
+            raw_setpoint = self._eff_cool - active_offset
         else:
-            error = max(0.0, self._heat_target - room_temp)
+            error = max(0.0, self._eff_heat - room_temp)
             active_offset = gentle_setpoint_offset(error, self._offset)
             if easing:
                 active_offset = min(active_offset, EASE_OFF_OFFSET)
-            raw_setpoint = self._heat_target + active_offset
+            raw_setpoint = self._eff_heat + active_offset
 
         # Correct for a unit sensor that misreads the room, so the unit's own
         # thermostat sees the room's real shortfall. Only running, fresh,
         # non-defrost readings after the start settle count.
-        target = self._cool_target if mode == HVACMode.COOL else self._heat_target
+        target = self._eff_cool if mode == HVACMode.COOL else self._eff_heat
         bias_adjust = self._bias_comp.update(
             now,
             mode=mode.value,
@@ -1508,44 +1646,71 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         setpoint = self._clamp(raw_setpoint, ds_min, ds_max, ds_step)
         available_fan = ds_state.attributes.get(ATTR_FAN_MODES) or []
 
-        fan_boost = not defrost_hold and not easing and self._defrost.fan_boost(now)
-        fan_error = 0.0 if easing else error
-        # When the setpoint can rise no further and the room has stalled short
-        # of target, airflow is the remaining lever: step the fan up, never
-        # into turbo. The push is spent when the engaged unit-sensor correction
-        # is fully applied with recovery within 0.5°F of its maximum (it moves
-        # in small steps with room progress), or at the unit limit.
-        at_limit = setpoint >= ds_max if mode == HVACMode.HEAT else setpoint <= ds_min
-        push_exhausted = not easing and (
-            at_limit
-            or (
-                self._bias_comp.exhausted(mode.value)
-                and self._recovery.applied >= self._recovery_max_offset - 0.5
+        ladder = self._build_quiet_ladder(available_fan) if self._quiet_active else []
+        self._quiet_ladder = ladder
+        quiet = bool(ladder)
+        if quiet:
+            # Quiet hours: the quietest fan, raised one level at a time only
+            # while the room falls behind. This replaces the tiers, the stall
+            # step-up and the post-defrost boost; the setpoint levers (offset,
+            # unit-sensor correction, recovery) still work as usual.
+            fan_boost = False
+            stall_level = 0
+            self._fan_stall.reset("quiet hours")
+            quiet_level = self._quiet.update(
+                now,
+                mode=mode.value,
+                room=room_temp,
+                target=target,
+                running=(
+                    ds_state.state == mode.value
+                    and self._start_settle_remaining_s() == 0
+                ),
+                hold=defrost_hold,
+                max_level=len(ladder) - 1,
             )
-        )
-        stall_level = self._fan_stall.update(
-            now,
-            mode=mode.value,
-            room=room_temp,
-            target=target,
-            push_exhausted=push_exhausted,
-            running=(
-                ds_state.state == mode.value
-                and self._start_settle_remaining_s() == 0
-            ),
-            hold=defrost_hold,
-            max_level=self._fan_steps_below_turbo(fan_error, available_fan),
-        )
-        # Easing off runs the lowest tier: the room is at target and the aim
-        # is the gentlest continuous output, not recovery.
-        fan_mode = self._pick_fan_mode(
-            fan_error,
-            available_fan,
-            tier_bump=max(1 if fan_boost else 0, stall_level),
-        )
+            fan_mode = ladder[0] if easing else ladder[quiet_level]
+        else:
+            if self._quiet.level or self._quiet.reason != "idle":
+                self._quiet.reset("idle")
+            fan_boost = not defrost_hold and not easing and self._defrost.fan_boost(now)
+            fan_error = 0.0 if easing else error
+            # When the setpoint can rise no further and the room has stalled short
+            # of target, airflow is the remaining lever: step the fan up, never
+            # into turbo. The push is spent when the engaged unit-sensor correction
+            # is fully applied with recovery within 0.5°F of its maximum (it moves
+            # in small steps with room progress), or at the unit limit.
+            at_limit = setpoint >= ds_max if mode == HVACMode.HEAT else setpoint <= ds_min
+            push_exhausted = not easing and (
+                at_limit
+                or (
+                    self._bias_comp.exhausted(mode.value)
+                    and self._recovery.applied >= self._recovery_max_offset - 0.5
+                )
+            )
+            stall_level = self._fan_stall.update(
+                now,
+                mode=mode.value,
+                room=room_temp,
+                target=target,
+                push_exhausted=push_exhausted,
+                running=(
+                    ds_state.state == mode.value
+                    and self._start_settle_remaining_s() == 0
+                ),
+                hold=defrost_hold,
+                max_level=self._fan_steps_below_turbo(fan_error, available_fan),
+            )
+            # Easing off runs the lowest tier: the room is at target and the aim
+            # is the gentlest continuous output, not recovery.
+            fan_mode = self._pick_fan_mode(
+                fan_error,
+                available_fan,
+                tier_bump=max(1 if fan_boost else 0, stall_level),
+            )
         drive_key = (
             mode,
-            self._cool_target if mode == HVACMode.COOL else self._heat_target,
+            self._eff_cool if mode == HVACMode.COOL else self._eff_heat,
         )
         if (
             self._defrost.phase == "defrost"
@@ -1568,12 +1733,12 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         await self._async_send(ds_state, mode, setpoint, fan_mode)
 
         if mode == HVACMode.COOL:
-            target_label = f"cool_target {self._cool_target:.1f}°F"
-            stop_label = f"will stop at {self._cool_target:.1f}°F"
+            target_label = f"cool_target {self._eff_cool:.1f}°F"
+            stop_label = f"will stop at {self._eff_cool:.1f}°F"
             offset_sign = "−"
         else:
-            target_label = f"heat_target {self._heat_target:.1f}°F"
-            stop_label = f"will stop at {self._heat_target:.1f}°F"
+            target_label = f"heat_target {self._eff_heat:.1f}°F"
+            stop_label = f"will stop at {self._eff_heat:.1f}°F"
             offset_sign = "+"
 
         bias_note = ""
@@ -1609,6 +1774,11 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             limit_note += f" Unit defrost ({stage}): {held}."
         elif fan_boost:
             limit_note += " Post-defrost fan boost (+1 tier)."
+        if quiet:
+            limit_note += (
+                f" Quiet fan hours: {fan_mode} (level {self._quiet.level} of "
+                f"{len(ladder) - 1}; {self._quiet.reason})."
+            )
         if stall_level or self._fan_stall.reason.startswith("watching"):
             limit_note += f" Stall fan step +{stall_level} ({self._fan_stall.reason})."
         if easing:
@@ -1740,6 +1910,152 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             "hvac_mode", state.state, "off", "set_hvac_mode", "hvac_mode"
         )
 
+    # ------------------------------------------------------------------ schedules
+
+    @property
+    def _eff_heat(self) -> float:
+        """Heat target in force now: the normal one unless a schedule applies."""
+        return self._sched_heat if self._comfort_schedule else self._heat_target
+
+    @property
+    def _eff_cool(self) -> float:
+        """Cool target in force now: the normal one unless a schedule applies."""
+        return self._sched_cool if self._comfort_schedule else self._cool_target
+
+    def _schedule_note(self) -> str:
+        """Schedule context appended to the decision reason."""
+        if not self._comfort_schedule:
+            return ""
+        note = (
+            f" Schedule: {self._schedule.reason}; targets "
+            f"{self._eff_heat:.1f}–{self._eff_cool:.1f}°F"
+        )
+        if self._schedule.planned_start is not None and self._schedule.period == "setback":
+            local = dt_util.as_local(self._schedule.planned_start)
+            note += f"; early start planned at {local.strftime('%H:%M')}"
+        return note + "."
+
+    def _schedule_label(self) -> str:
+        """Short label for a schedule period that changes the targets."""
+        if not self._comfort_schedule:
+            return ""
+        return {
+            "setback": "setback",
+            "early_start": "early start",
+            "hold": "hold",
+        }.get(self._schedule.period, "")
+
+    def _schedule_overrides_base(self) -> bool:
+        """Whether the current targets come from the schedule, not the normal ones."""
+        if not self._comfort_schedule:
+            return False
+        state = self.hass.states.get(self._comfort_schedule)
+        if state is None or state.state not in ("on", "off"):
+            return False
+        if state.state == "off" or self._schedule.hold is not None:
+            return True
+        heat, cool = self._schedule_block_targets(state)
+        return heat is not None or cool is not None
+
+    @staticmethod
+    def _schedule_next_event(state: State | None) -> datetime | None:
+        if state is None:
+            return None
+        return parse_event_time(state.attributes.get("next_event"))
+
+    @staticmethod
+    def _schedule_block_targets(state: State) -> tuple[float | None, float | None]:
+        """Heat and cool targets from the active block's data, if any."""
+        heat = _as_float_attr(state.attributes.get(SCHEDULE_DATA_HEAT_TARGET))
+        cool = _as_float_attr(state.attributes.get(SCHEDULE_DATA_COOL_TARGET))
+        heat = heat if heat is not None and math.isfinite(heat) else None
+        cool = cool if cool is not None and math.isfinite(cool) else None
+        return heat, cool
+
+    def _update_effective_targets(
+        self,
+        now: datetime,
+        room: float | None,
+        outdoor: float | None,
+        allow_heat: bool,
+        allow_cool: bool,
+    ) -> None:
+        """Set this tick's heat and cool targets from the comfort schedule."""
+        if not self._comfort_schedule:
+            return
+        state = self.hass.states.get(self._comfort_schedule)
+        schedule_state = state.state if state is not None else None
+        block_heat = block_cool = None
+        if state is not None and schedule_state == "on":
+            block_heat, block_cool = self._schedule_block_targets(state)
+        rates = {}
+        for mode, gap in (
+            ("heat", self._heat_target - room if room is not None else 0.0),
+            ("cool", room - self._cool_target if room is not None else 0.0),
+        ):
+            # Early start runs on the normal tiers, never the quiet fan.
+            fan = self._pick_fan_mode(max(0.0, gap), self._tier_fan_modes())
+            rates[mode] = self._thermal_learner.learned_rate(mode, fan, outdoor)
+        result = self._schedule.resolve(
+            now,
+            schedule_state=schedule_state,
+            next_event=self._schedule_next_event(state),
+            block_heat=block_heat,
+            block_cool=block_cool,
+            base_heat=self._heat_target,
+            base_cool=self._cool_target,
+            room=room,
+            rates=rates,
+            allow_heat=allow_heat,
+            allow_cool=allow_cool,
+        )
+        heat, cool = result.heat, result.cool
+        if heat != self._sched_heat or cool != self._sched_cool:
+            self._recovery.reset("schedule changed targets")
+        self._sched_heat, self._sched_cool = heat, cool
+
+    def _tier_fan_modes(self) -> list[str]:
+        """Fan modes the tiers name, in tier order (for rate lookups)."""
+        return list(dict.fromkeys(t["fan_mode"] for t in self._fan_tiers))
+
+    def _quiet_on(self) -> bool:
+        if not self._quiet_schedule:
+            return False
+        state = self.hass.states.get(self._quiet_schedule)
+        return state is not None and state.state == "on"
+
+    def _fan_ranking(self, available: list[str]) -> list[str]:
+        """Available fan modes from quietest to strongest.
+
+        The tier modes in tier order; a configured quiet mode that is not a
+        tier mode goes below them all.
+        """
+        ranked = list(
+            dict.fromkeys(
+                t["fan_mode"] for t in self._fan_tiers if t["fan_mode"] in available
+            )
+        )
+        quiet = self._quiet_fan_mode
+        if self._quiet_schedule and quiet and quiet in available and quiet not in ranked:
+            ranked.insert(0, quiet)
+        return ranked
+
+    def _build_quiet_ladder(self, available: list[str]) -> list[str]:
+        """Fan modes allowed in quiet hours, quietest first."""
+        ranked = self._fan_ranking(available)
+        if not ranked:
+            return []
+        start = 0
+        if self._quiet_fan_mode in ranked:
+            start = ranked.index(self._quiet_fan_mode)
+        if self._quiet_max_fan_mode in ranked:
+            end = ranked.index(self._quiet_max_fan_mode)
+        else:
+            non_turbo = [i for i, m in enumerate(ranked) if m.lower() != "turbo"]
+            end = non_turbo[-1] if non_turbo else len(ranked) - 1
+        end = max(start, end)
+        return ranked[start : end + 1]
+
     # ------------------------------------------------------------------ helpers
 
     def _defrost_sensor_on(self) -> bool | None:
@@ -1850,12 +2166,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         if limit not in available:
             return requested
 
-        ranked = [
-            tier["fan_mode"]
-            for tier in self._fan_tiers
-            if tier["fan_mode"] in available
-        ]
-        ranked = list(dict.fromkeys(ranked))
+        ranked = self._fan_ranking(available)
         if limit not in ranked:
             return limit
         if requested not in ranked:

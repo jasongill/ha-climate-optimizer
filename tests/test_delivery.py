@@ -66,6 +66,7 @@ NS.update(
     dt_util=SimpleNamespace(
         utcnow=lambda: datetime.now(timezone.utc),
         parse_datetime=lambda s: datetime.fromisoformat(s) if s else None,
+        as_local=lambda d: d,
     ),
 )
 for attr in (
@@ -80,6 +81,8 @@ for attr in (
     NS["ATTR_" + attr] = attr.lower()
 for name in (
     "BiasCompensator", "FanStallBoost", "StallSettings",
+    "ComfortSchedule", "QuietFan", "QuietSettings", "ScheduleSettings",
+    "parse_event_time",
     "DefrostTracker",
     "EASE_OFF_OFFSET",
     "EaseOff",

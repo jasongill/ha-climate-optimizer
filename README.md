@@ -4,6 +4,32 @@ A Home Assistant custom integration that wraps a "dumb" climate device (such as 
 
 Each virtual climate device pairs one room sensor with one downstream climate entity and runs its own control loop, so you can get tight room-level behavior out of equipment that would otherwise let temperature drift or idle its indoor fan 24/7.
 
+## v0.17.0 — comfort schedules and quiet fan hours
+
+- **Comfort schedule.** Pick a Home Assistant Schedule helper under
+  **Configure → Schedules**. While it is on, the normal targets apply (or a
+  `heat_target` / `cool_target` set in the active block's data); while it is
+  off, the targets relax by a heat and a cool setback (4° by default).
+- **Early start.** Before comfort hours begin, the normal targets come back
+  early enough for the room to be there on time, using the room's learned
+  heating or cooling rate and the outdoor temperature (2 °F an hour until a
+  rate is learned), and never more than 2 hours early by default.
+- **Manual changes hold.** A thermostat change outside plain comfort hours
+  holds until the schedule next changes; during comfort hours it changes the
+  normal targets, as before.
+- **Quiet fan hours.** Pick a second schedule (or the same one) and a quiet
+  fan mode, such as the unit's mute or silent mode. While it is on, the unit
+  runs at that mode and accepts longer runs. The fan steps up one level only
+  when the room stays at least 1° short without progress for 30 minutes, up
+  to a highest mode you choose, and steps back down once the room recovers.
+- **Target edits in the options stick.** Changing the heat or cool target
+  under Configure → Targets & Area now takes effect after the reload instead
+  of being replaced by the targets saved before it. A restart still keeps
+  targets set from the thermostat.
+- **Nothing changes without a schedule.** With no schedule picked, the
+  targets, fan and commands are exactly as in v0.16.1. See
+  [Schedules](#options-configure--schedules).
+
 ## v0.16.1 — safer emergency fallback and Celsius-step setpoints
 
 - **No emergency during startup.** For the first 2 minutes after the
@@ -285,6 +311,69 @@ Thresholds for the [unit-sensor correction](#unit-sensor-correction) and the [fa
 | Fan step-up: further waits | 10 | 5–120 | Stalled minutes before each further step. The fan never steps into turbo. |
 
 Once a unit's correction has switched on, it stays on for that mode across restarts and option changes. Lowering the cap takes effect at once; to make a unit start over, set the cap to 0 and back.
+
+### Options (Configure → Schedules)
+
+Both features are optional and per device; leave an entity empty to turn that
+feature off. Create the schedules under **Settings → Devices & services →
+Helpers → Schedule**. An `input_boolean` or `binary_sensor` also works, but only
+a Schedule helper says when the next period starts, which early start needs.
+Temperatures are in the room sensor's degrees.
+
+**Comfort schedule.** While the schedule is on, the device uses its normal
+heat and cool targets. While it is off, the heat target drops by the heat
+setback and the cool target rises by the cool setback. To use different
+targets in one block, add data to that block in the Schedule helper, for
+example `heat_target: 68` or `cool_target: 75`; Home Assistant exposes it
+only while the block is active.
+
+Before each comfort period starts, the normal targets come back early: the
+gap between the room and the target, divided by the room's learned rate for
+that mode, fan and outdoor temperature, plus 25% and 10 minutes. Until a rate
+has been learned with reasonable confidence, the fallback rate is used. Once
+an early start has begun it holds until the period starts. It runs on the
+normal fan tiers unless quiet fan hours are on at the same time.
+
+A thermostat change during setback, an early start, or a block with its own
+targets is a hold: it lasts until the schedule next changes, and the normal
+targets are kept. A change during plain comfort hours changes the normal
+targets. If the schedule entity is missing or unavailable, the normal targets
+apply. The `comfort_schedule_state` attribute shows the period, any hold, and
+the planned early start; `effective_heat_target` and `effective_cool_target`
+show the targets in force, and the decision reason says why.
+
+| Setting | Default | Range | What it does |
+|---|---|---|---|
+| Comfort schedule | none | entity | On = normal targets, off = setbacks. |
+| Heat setback | 4 | 0–15 | How far the heat target drops outside comfort hours. |
+| Cool setback | 4 | 0–15 | How far the cool target rises outside comfort hours. |
+| Early start: maximum minutes | 120 | 0–360 | The most it will start before comfort hours. 0 turns early start off. |
+| Early start: fallback rate | 2 | 0.5–10 | Degrees per hour assumed until a rate is learned. |
+
+**Quiet fan hours.** While the quiet schedule is on, the unit runs its quiet
+fan mode instead of the fan tiers, accepting longer runs. Pick the mode from
+the unit's own list (for example a mute or silent mode below the tier modes);
+left empty, the lowest tier mode is used. If the room stays at least the quiet
+shortfall short of target and gains less than the stall-tuning progress figure
+for the quiet wait, the fan goes up one level (through the tier modes, in
+order), and again after each further wait, up to the highest mode allowed.
+Once the room is back within half the shortfall, the fan comes down one level
+per wait. The setpoint levers (offset, unit-sensor correction, recovery) work
+as usual and, with the default waits, usually act before the fan does.
+
+During quiet hours the stall fan step-up and the post-defrost fan boost are
+off; easing off uses the quiet mode; a defrost keeps the fan as it was; and a
+temporary fan limit still applies, so the lower of the two wins. Emergency
+fallback ignores quiet hours. The `quiet_fan` attribute shows the ladder, the
+level and why.
+
+| Setting | Default | Range | What it does |
+|---|---|---|---|
+| Quiet fan schedule | none | entity | On = quietest fan. Can be the comfort schedule or another helper. |
+| Quiet fan mode | lowest tier mode | fan mode | The mode to run during quiet hours. |
+| Highest fan allowed | highest non-turbo mode | fan mode | The fan never goes above this during quiet hours. |
+| Quiet shortfall | 1.0 | 0.3–5 | Only steps up when the room is at least this far short. |
+| Quiet wait | 30 | 5–120 | Minutes without progress before each step up, and between steps down. |
 
 ### Temporary fan limit
 

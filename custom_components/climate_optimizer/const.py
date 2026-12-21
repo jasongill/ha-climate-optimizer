@@ -174,3 +174,38 @@ STALL_TUNING_FIELDS: list[tuple[str, float, float, float]] = [
     (CONF_FAN_STEP_FIRST_MINUTES, DEFAULT_FAN_STEP_FIRST_MINUTES, 10, 240),
     (CONF_FAN_STEP_NEXT_MINUTES, DEFAULT_FAN_STEP_NEXT_MINUTES, 5, 120),
 ]
+
+# Comfort schedule ("Schedules" options page). An on/off entity, normally a
+# schedule helper: on = normal targets, off = targets relaxed by the setbacks.
+CONF_COMFORT_SCHEDULE = "comfort_schedule"
+CONF_SCHEDULE_HEAT_SETBACK = "schedule_heat_setback"
+CONF_SCHEDULE_COOL_SETBACK = "schedule_cool_setback"
+CONF_EARLY_START_MAX_MINUTES = "early_start_max_minutes"
+CONF_EARLY_START_FALLBACK_RATE = "early_start_fallback_rate"
+DEFAULT_SCHEDULE_HEAT_SETBACK = 4.0
+DEFAULT_SCHEDULE_COOL_SETBACK = 4.0
+DEFAULT_EARLY_START_MAX_MINUTES = 120
+DEFAULT_EARLY_START_FALLBACK_RATE = 2.0  # °F per hour
+# Optional per-block data keys on the schedule helper.
+SCHEDULE_DATA_HEAT_TARGET = "heat_target"
+SCHEDULE_DATA_COOL_TARGET = "cool_target"
+
+# Quiet fan hours: while this on/off entity is on, run the quietest fan and
+# step up only when the room falls behind.
+CONF_QUIET_SCHEDULE = "quiet_schedule"
+CONF_QUIET_FAN_MODE = "quiet_fan_mode"
+CONF_QUIET_MAX_FAN_MODE = "quiet_max_fan_mode"
+CONF_QUIET_SHORTFALL = "quiet_shortfall"
+CONF_QUIET_STEP_MINUTES = "quiet_step_minutes"
+DEFAULT_QUIET_SHORTFALL = 1.0
+DEFAULT_QUIET_STEP_MINUTES = 30
+
+# (key, default, minimum, maximum)
+SCHEDULE_NUMBER_FIELDS: list[tuple[str, float, float, float]] = [
+    (CONF_SCHEDULE_HEAT_SETBACK, DEFAULT_SCHEDULE_HEAT_SETBACK, 0.0, 15.0),
+    (CONF_SCHEDULE_COOL_SETBACK, DEFAULT_SCHEDULE_COOL_SETBACK, 0.0, 15.0),
+    (CONF_EARLY_START_MAX_MINUTES, DEFAULT_EARLY_START_MAX_MINUTES, 0, 360),
+    (CONF_EARLY_START_FALLBACK_RATE, DEFAULT_EARLY_START_FALLBACK_RATE, 0.5, 10.0),
+    (CONF_QUIET_SHORTFALL, DEFAULT_QUIET_SHORTFALL, 0.3, 5.0),
+    (CONF_QUIET_STEP_MINUTES, DEFAULT_QUIET_STEP_MINUTES, 5, 120),
+]
