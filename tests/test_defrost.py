@@ -21,8 +21,9 @@ def at(clock: str) -> datetime:
     return DAY + timedelta(hours=hours, minutes=minutes, seconds=seconds)
 
 
-# (time, defrost binary sensor, hvac_action, unit current_temperature) from
-# a typical heat-pump defrost: idle/drying while the unit's reading drops.
+# (time, defrost binary sensor, hvac_action, unit current_temperature) for a
+# typical defrost: the unit reports idle/drying, its own reading drops about
+# 12°F, then it recovers over about ten minutes after the defrost ends.
 REAL_DEFROST = [
     ("03:02:55", False, "heating", 71),
     ("03:04:33", True, "heating", 71),

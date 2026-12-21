@@ -84,7 +84,7 @@ class FanStallBoostTests(unittest.TestCase):
         self.assertEqual(self.tick(31, mode="cool", room=75.0, target=75.0), 0)
 
     def test_tier_boundary_flicker_keeps_the_fan_where_it_is(self):
-        # Overnight, a room sensor's 0.18°F steps move the error
+        # A room sensor that reports in 0.18°F steps moves the error
         # across the 1°F tier boundary, so the natural tier flips between low
         # (2 levels below high) and medium (1 below). The fan should stay on high.
         for m in range(41):
@@ -96,8 +96,8 @@ class FanStallBoostTests(unittest.TestCase):
             self.assertEqual(level, 1 if flick else 2)
 
     def test_brief_gate_drop_delays_but_does_not_restart_the_wait(self):
-        # The correction lagged its rising estimate for
-        # a few minutes at a time. The room's stall clock keeps running.
+        # The correction lags its rising estimate for a few minutes at a
+        # time. The room's stall clock keeps running.
         for m in range(25):
             self.assertEqual(self.tick(m), 0)
         for m in range(25, 33):
@@ -180,7 +180,7 @@ class FanStallControllerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fan, "low")
 
     async def test_unit_without_the_correction_keeps_its_tiers(self):
-        # A unit with no correction engaged, room a little short.
+        # A unit without the correction engaged, room a little short.
         self.states["climate.split"].attributes.update(
             temperature=72, current_temperature=70
         )

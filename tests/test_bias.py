@@ -29,16 +29,16 @@ class BiasCompensatorTests(unittest.TestCase):
         return self.comp.update(START + timedelta(minutes=minute), **params)
 
     def test_unit_held_at_its_setpoint_short_of_target_engages(self):
-        # Room A: the unit read 73 against its own
-        # setpoint of 70 while the room sat near 65.
+        # Room A: the unit reads 73 against its own setpoint of 70 while the
+        # room sits near 65.
         outputs = [self.tick(m) for m in range(11)]
         self.assertEqual(outputs[9], 0)
         self.assertAlmostEqual(outputs[10], 7.8)
         self.assertTrue(self.comp.state("heat").engaged)
 
     def test_normal_start_near_the_deadband_does_not_engage(self):
-        # Room B, a normal start: room 0.6-0.7 short at start,
-        # unit within a degree of its setpoint throughout.
+        # Room B, a normal start: room 0.6-0.7 short, unit within a degree
+        # of its setpoint throughout.
         for m in range(30):
             self.assertEqual(self.tick(m, room=69.3, target=70.0, unit_temp=72.0,
                                        unit_setpoint=72.0), 0)
@@ -67,16 +67,16 @@ class BiasCompensatorTests(unittest.TestCase):
         self.assertFalse(self.comp.state("heat").engaged)
 
     def test_small_shortfall_engages_only_after_thirty_minutes(self):
-        # Room A on a cold evening: room 0.6-1.0°F short all
-        # evening, unit at its own setpoint, the room not gaining.
+        # Room A on a cold evening: room 0.6-1.0°F short for hours, unit at
+        # its own setpoint, the room not gaining.
         outputs = [self.tick(m, room=66.2) for m in range(31)]
         self.assertEqual(outputs[29], 0)
         self.assertAlmostEqual(outputs[30], 6.8)
         self.assertTrue(self.comp.state("heat").engaged)
 
     def test_normal_start_a_little_short_does_not_engage(self):
-        # Room B, a normal start: 0.6-0.7°F short for about 14
-        # minutes with the unit at its setpoint, then the room reaches target.
+        # Room B, a normal start: 0.6-0.7°F short for about 14 minutes with
+        # the unit at its setpoint, then the room reaches target.
         for m in range(15):
             self.assertEqual(self.tick(m, room=69.35, target=70.0, unit_temp=72.0,
                                        unit_setpoint=72.0), 0)
