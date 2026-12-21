@@ -4,6 +4,19 @@ A Home Assistant custom integration that wraps a "dumb" climate device (such as 
 
 Each virtual climate device pairs one room sensor with one downstream climate entity and runs its own control loop, so you can get tight room-level behavior out of equipment that would otherwise let temperature drift or idle its indoor fan 24/7.
 
+## v0.15.0 — a larger unit-sensor correction that switches on sooner
+
+- **Higher cap.** The unit-sensor correction is now capped at 18°F instead of
+  10°F. Some units read 14–15°F above the room in cold weather, and the old
+  cap left them throttling on their own sensor. 18°F covers that with room to
+  spare and stays under the 20°F glitch limit for readings.
+- **Switches on for a smaller, longer stall.** Besides the existing rule (1°F
+  short for 10 minutes), the correction now also switches on when the room
+  stays at least 0.5°F short for 30 minutes, with the unit at its own setpoint
+  and the room gaining under 0.3°F. A normal start is a short dip near target
+  and does not last that long. The slew, hysteresis, filtering and fan step-up
+  logic are unchanged. See [Unit-sensor correction](#unit-sensor-correction).
+
 ## v0.14.0 — step the fan up when the setpoint has nothing left
 
 - **Fan step-up on a stall.** When the pushed setpoint can rise no further
@@ -107,11 +120,11 @@ The configured downstream offset is the maximum base offset. Within 1°F of targ
 
 A mini split runs until its own sensor reaches its setpoint. When that sensor reads well above the room in heat (or below it in cool), the unit throttles or stops while the room is still short, and the gentle offset near target makes this worse. For example, if a unit's sensor reads 8°F above a room that should be at 68°F, a pushed setpoint of 70–74°F leaves it idling several degrees short.
 
-The controller corrects for this, but only on a unit that has shown the problem: for 10 continuous minutes the room stays at least 1°F short of target and gains less than 0.3°F, while the unit reads at or above (within 1°F of) its own setpoint. A normal start sits about one deadband below target, so it cannot qualify, and a room that is warming on its own does not count. Once engaged, the correction stays engaged for that mode, including across restarts; `unit_bias_compensation` shows whether it is. Once engaged, the correction is added to the pushed setpoint (target + gentle offset + correction), which makes the unit see the room's real shortfall:
+The controller corrects for this, but only on a unit that has shown the problem: the unit reads at or above (within 1°F of) its own setpoint and the room gains less than 0.3°F, while the room stays at least 1°F short of target for 10 continuous minutes, or at least 0.5°F short for 30. A normal start dips only briefly near target, so it cannot qualify, and a room that is warming on its own does not count. Once engaged, the correction stays engaged for that mode, including across restarts; `unit_bias_compensation` shows whether it is. Once engaged, the correction is added to the pushed setpoint (target + gentle offset + correction), which makes the unit see the room's real shortfall:
 
 - The bias is the median of the unit-minus-room difference over the last 30 minutes, using only readings taken while the unit reports heating (or cooling), after the start settle, outside a defrost window, and not stale. Readings more than 20°F off are discarded.
 - Only the demand-increasing side is used: a unit reading high in heat, or low in cool. Heat and cool are tracked separately.
-- The correction is capped at 10°F, ignores changes under 0.5°F, and moves at most 1°F every 10 minutes. The downstream min/max clamp still applies, and the controller still stops at the room target.
+- The correction is capped at 18°F (readings more than 20°F off are discarded as glitches), ignores changes under 0.5°F, and moves at most 1°F every 10 minutes. The downstream min/max clamp still applies, and the controller still stops at the room target.
 - It is saved in the entity's state, so a restart or options change does not drop it.
 
 The `downstream_sensor_bias` attribute remains the fast diagnostic average; `unit_bias_compensation` shows the filtered estimate, whether the correction is engaged, and the value applied, per mode.

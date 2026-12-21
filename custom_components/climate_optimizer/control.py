@@ -715,13 +715,17 @@ class EaseOff:
         return False, "easing off instead of stopping"
 
 
-BIAS_COMP_MAX = 10.0
+BIAS_COMP_MAX = 18.0
 BIAS_SAMPLE_WINDOW = timedelta(minutes=30)
 BIAS_MIN_SAMPLES = 5
 BIAS_GLITCH = 20.0
 BIAS_ENGAGE_SHORTFALL = 1.0
 BIAS_ENGAGE_PINNED_WITHIN = 1.0
 BIAS_ENGAGE_AFTER = timedelta(minutes=10)
+# A smaller shortfall can also engage, but only if it lasts three times as
+# long, which a normal start (about one deadband short) never does.
+BIAS_ENGAGE_SLOW_SHORTFALL = 0.5
+BIAS_ENGAGE_SLOW_AFTER = timedelta(minutes=30)
 BIAS_ENGAGE_MAX_PROGRESS = 0.3
 BIAS_HYSTERESIS = 0.5
 BIAS_SLEW = 1.0
@@ -738,6 +742,7 @@ class _ModeBias:
         self.applied = 0.0
         self.pinned_since: datetime | None = None
         self.pinned_room = 0.0
+        self.short_since: datetime | None = None
         self.changed_at: datetime | None = None
         self.last_update: datetime | None = None
         self.wanted = 0.0
@@ -752,11 +757,11 @@ class BiasCompensator:
     short of target. Adding the measured bias to the pushed setpoint makes the
     unit see the room's real shortfall.
 
-    It is applied only to a unit that has shown the problem: for ten
-    continuous minutes the room stays at least a degree short of target and
-    gains less than 0.3 degrees, while the unit reads at or above (within a
-    degree of) its own setpoint. A normal start sits only about the deadband
-    below target, so it cannot qualify. Once engaged, the correction stays
+    It is applied only to a unit that has shown the problem: the unit reads
+    at or above (within a degree of) its own setpoint and the room gains less
+    than 0.3 degrees, while the room stays at least a degree short of target
+    for ten continuous minutes, or at least half a degree short for thirty.
+    A normal start dips only briefly near target, so it cannot qualify. Once engaged, the correction stays
     engaged for that mode, across restarts. Units that keep
     delivering heat however their sensor reads are left unchanged. Only the
     demand-increasing side is used (a unit reading high in heat, or low in
@@ -801,6 +806,7 @@ class BiasCompensator:
         ):
             # A stopped cycle or clock reversal breaks the pinned interval.
             state.pinned_since = None
+            state.short_since = None
         state.last_update = now
 
         usable = (
@@ -824,11 +830,12 @@ class BiasCompensator:
         state.wanted = wanted
 
         if not state.engaged:
+            shortfall = (target - room) * direction
             pinned = (
                 usable
                 and unit_setpoint is not None
                 and math.isfinite(unit_setpoint)
-                and (target - room) * direction >= BIAS_ENGAGE_SHORTFALL
+                and shortfall >= BIAS_ENGAGE_SLOW_SHORTFALL
                 and (unit_setpoint - unit_temp) * direction
                 <= BIAS_ENGAGE_PINNED_WITHIN
             )
@@ -839,13 +846,25 @@ class BiasCompensator:
                 pinned = False
             if not pinned:
                 state.pinned_since = None
-            elif state.pinned_since is None:
-                state.pinned_since = now
-                state.pinned_room = room
-            if (
-                state.pinned_since is not None
-                and now - state.pinned_since >= BIAS_ENGAGE_AFTER
-                and wanted > 0
+                state.short_since = None
+            else:
+                if state.pinned_since is None:
+                    state.pinned_since = now
+                    state.pinned_room = room
+                # The fast path needs the full degree for the whole interval.
+                if shortfall < BIAS_ENGAGE_SHORTFALL:
+                    state.short_since = None
+                elif state.short_since is None:
+                    state.short_since = now
+            if wanted > 0 and (
+                (
+                    state.short_since is not None
+                    and now - state.short_since >= BIAS_ENGAGE_AFTER
+                )
+                or (
+                    state.pinned_since is not None
+                    and now - state.pinned_since >= BIAS_ENGAGE_SLOW_AFTER
+                )
             ):
                 state.engaged = True
                 state.applied = round(wanted, 1)

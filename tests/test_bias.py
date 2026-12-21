@@ -63,8 +63,35 @@ class BiasCompensatorTests(unittest.TestCase):
         for m in range(60):
             self.assertEqual(self.tick(m, unit_temp=68.0), 0)
         for m in range(60, 120):
-            self.assertEqual(self.tick(m, room=66.2), 0)
+            self.assertEqual(self.tick(m, room=66.6), 0)  # 0.4°F short
         self.assertFalse(self.comp.state("heat").engaged)
+
+    def test_small_shortfall_engages_only_after_thirty_minutes(self):
+        # Room A on a cold evening: room 0.6-1.0°F short all
+        # evening, unit at its own setpoint, the room not gaining.
+        outputs = [self.tick(m, room=66.2) for m in range(31)]
+        self.assertEqual(outputs[29], 0)
+        self.assertAlmostEqual(outputs[30], 6.8)
+        self.assertTrue(self.comp.state("heat").engaged)
+
+    def test_normal_start_a_little_short_does_not_engage(self):
+        # Room B, a normal start: 0.6-0.7°F short for about 14
+        # minutes with the unit at its setpoint, then the room reaches target.
+        for m in range(15):
+            self.assertEqual(self.tick(m, room=69.35, target=70.0, unit_temp=72.0,
+                                       unit_setpoint=72.0), 0)
+        for m in range(15, 60):
+            self.assertEqual(self.tick(m, room=70.0, target=70.0, unit_temp=72.0,
+                                       unit_setpoint=72.0), 0)
+        self.assertFalse(self.comp.state("heat").engaged)
+
+    def test_dip_below_a_degree_keeps_the_slow_clock_but_resets_the_fast_one(self):
+        # 1.2°F short for 8 minutes, 0.8°F for 3, 1.2°F again: the fast path
+        # restarts, the slow path keeps counting from minute 0.
+        rooms = [65.8] * 8 + [66.2] * 3 + [65.8] * 25
+        outputs = [self.tick(m, room=r) for m, r in enumerate(rooms)]
+        self.assertEqual(outputs[20], 0)   # fast clock restarted at 11
+        self.assertNotEqual(outputs[21], 0)  # 10 minutes from 11
 
     def test_ineligible_readings_neither_sample_nor_engage(self):
         for m in range(30):
@@ -84,7 +111,8 @@ class BiasCompensatorTests(unittest.TestCase):
     def test_cap_and_glitch_rejection(self):
         self.tick(0, unit_temp=95.0)
         self.assertEqual(len(self.comp.state("heat").samples), 0)
-        outputs = [self.tick(m, unit_temp=80.0, unit_setpoint=80.0) for m in range(1, 12)]
+        # 84 - 65.2 = 18.8: under the 20°F glitch limit, over the 18°F cap.
+        outputs = [self.tick(m, unit_temp=84.0, unit_setpoint=84.0) for m in range(1, 12)]
         self.assertEqual(outputs[-1], _CONTROL.BIAS_COMP_MAX)
 
     def test_cooling_uses_only_a_low_reading(self):
@@ -110,12 +138,12 @@ class BiasCompensatorTests(unittest.TestCase):
         for m in range(11, 60):
             out = self.tick(m, unit_temp=73.3)
         self.assertAlmostEqual(out, 7.8)
-        trace = [self.tick(m, unit_temp=78.0) for m in range(60, 121)]
+        trace = [self.tick(m, unit_temp=84.0) for m in range(60, 200)]
         changes = [i for i in range(1, len(trace)) if trace[i] != trace[i - 1]]
         for a, b in zip(changes, changes[1:]):
             self.assertGreaterEqual(b - a, 10)
         self.assertTrue(all(abs(trace[i] - trace[i - 1]) <= 1.0 + 1e-9 for i in range(1, len(trace))))
-        # Capped at 10; the last fraction below the cap is inside hysteresis.
+        # Capped at 18; the last fraction below the cap is inside hysteresis.
         self.assertLessEqual(max(trace), _CONTROL.BIAS_COMP_MAX)
         self.assertGreater(trace[-1], _CONTROL.BIAS_COMP_MAX - _CONTROL.BIAS_HYSTERESIS)
 

@@ -114,7 +114,7 @@ FAN_MODES = ["auto", "low", "medium", "high", "mute", "turbo"]
 
 
 class FanStallControllerTests(unittest.IsolatedAsyncioTestCase):
-    """A room 0.8-1.3°F short of 67 overnight, correction capped."""
+    """A room 0.8-1.3°F short of 67 overnight, correction fully applied."""
 
     def setUp(self):
         delivery.DeliveryTests.setUp(self)
@@ -133,9 +133,10 @@ class FanStallControllerTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def engage_bias(self, estimate=13.89):
+        # Fully applied: nothing more for the correction to add.
         self.device._bias_comp.restore({
             "version": 1,
-            "heat": {"estimate": estimate, "engaged": True, "applied": 10.0},
+            "heat": {"estimate": estimate, "engaged": True, "applied": 13.9},
             "cool": {"estimate": None, "engaged": False, "applied": 0.0},
         })
 
