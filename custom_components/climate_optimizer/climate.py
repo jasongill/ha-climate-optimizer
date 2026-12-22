@@ -300,10 +300,20 @@ def _build_fan_tiers(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     return tiers
 
 
+# Home Assistant 2026.11 renamed the climate temperature members to native_*
+# and deprecates the old names (they stop working in 2027.11). Provide only
+# the set this Home Assistant expects, so older versions keep working and newer
+# ones see no deprecated member.
+_NATIVE_TEMPERATURE_API = hasattr(ClimateEntity, "native_current_temperature")
+
+
 class VirtualClimateDevice(ClimateEntity, RestoreEntity):
     """Virtual climate entity that drives a downstream unit from a room sensor."""
 
-    _attr_temperature_unit = UnitOfTemperature.FAHRENHEIT
+    if _NATIVE_TEMPERATURE_API:
+        _attr_native_temperature_unit = UnitOfTemperature.FAHRENHEIT
+    else:
+        _attr_temperature_unit = UnitOfTemperature.FAHRENHEIT
     _attr_hvac_modes = [
         HVACMode.OFF,
         HVACMode.HEAT_COOL,
@@ -580,7 +590,14 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
 
         if self._area_id:
             dev_reg = dr.async_get(self.hass)
-            device = dev_reg.async_get_device(identifiers={(DOMAIN, self._entry_id)})
+            lookup = getattr(dev_reg, "async_get_device_by_identifier", None)
+            if lookup is not None:
+                # Home Assistant 2026.8+; async_get_device stops working in 2027.8.
+                device = lookup((DOMAIN, self._entry_id), self._entry_id)
+            else:
+                device = dev_reg.async_get_device(
+                    identifiers={(DOMAIN, self._entry_id)}
+                )
             if device is not None and device.area_id != self._area_id:
                 dev_reg.async_update_device(device.id, area_id=self._area_id)
 
@@ -598,32 +615,59 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         )
         return self._attr_supported_features | temperature_feature
 
-    @property
-    def target_temperature(self) -> float | None:
-        """Return the setpoint for the selected single-temperature mode."""
+    def _single_target(self) -> float | None:
+        """The setpoint for the selected single-temperature mode."""
         if self._attr_hvac_mode == HVACMode.HEAT:
             return self._eff_heat
         if self._attr_hvac_mode == HVACMode.COOL:
             return self._eff_cool
         return None
 
-    @property
-    def current_temperature(self) -> float | None:
+    def _room_temperature(self) -> float | None:
         return _as_float(self.hass.states.get(self._source_temp))
+
+    # Temperatures are reported in °F; Home Assistant converts them for display.
+    if _NATIVE_TEMPERATURE_API:
+
+        @property
+        def native_target_temperature(self) -> float | None:
+            return self._single_target()
+
+        @property
+        def native_current_temperature(self) -> float | None:
+            return self._room_temperature()
+
+        @property
+        def native_target_temperature_low(self) -> float:
+            return self._eff_heat
+
+        @property
+        def native_target_temperature_high(self) -> float:
+            return self._eff_cool
+
+    else:
+
+        @property
+        def target_temperature(self) -> float | None:
+            return self._single_target()
+
+        @property
+        def current_temperature(self) -> float | None:
+            return self._room_temperature()
+
+        @property
+        def target_temperature_low(self) -> float:
+            return self._eff_heat
+
+        @property
+        def target_temperature_high(self) -> float:
+            return self._eff_cool
 
     @property
     def current_humidity(self) -> float | None:
         if not self._source_humidity:
             return None
         return _as_float(self.hass.states.get(self._source_humidity))
-
-    @property
-    def target_temperature_low(self) -> float:
-        return self._eff_heat
-
-    @property
-    def target_temperature_high(self) -> float:
-        return self._eff_cool
 
     @property
     def min_temp(self) -> float:
@@ -1028,7 +1072,7 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             unit_temp=_as_float_attr(ds_state.attributes.get("current_temperature")),
         )
 
-        room_temp = self.current_temperature
+        room_temp = self._room_temperature()
         self._last_room_temp = room_temp
 
         # Treat the room sensor as lost if it has no value, hasn't reported

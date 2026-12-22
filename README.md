@@ -4,6 +4,20 @@ A Home Assistant custom integration that wraps a "dumb" climate device (such as 
 
 Each virtual climate device pairs one room sensor with one downstream climate entity and runs its own control loop, so you can get tight room-level behavior out of equipment that would otherwise let temperature drift or idle its indoor fan 24/7.
 
+## v0.17.2 — ready for Home Assistant 2027.11
+
+- **New temperature API.** Home Assistant 2026.11 renamed the climate
+  temperature members (`native_current_temperature` and friends) and stops
+  supporting the old names in 2027.11. The entity now uses the new names on
+  2026.11 and later, and the old ones on earlier versions, so the
+  deprecation warnings are gone. Displayed temperatures and thermostat
+  changes behave as before, in °F and °C.
+- **New device lookup.** Assigning the device to its area now uses
+  `async_get_device_by_identifier` (Home Assistant 2026.8+), since
+  `async_get_device` stops working in 2027.8. Older versions use the
+  previous call.
+- The minimum Home Assistant version is unchanged (2026.3.0).
+
 ## v0.17.1 — early start on time
 
 - **Early start accounts for the fan tiers.** A run starts on the tier for the
