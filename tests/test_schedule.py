@@ -406,6 +406,41 @@ class ComfortControllerTests(unittest.IsolatedAsyncioTestCase):
         state_attr = self.device.extra_state_attributes["comfort_schedule_state"]
         self.assertEqual(state_attr["period"], "early_start")
 
+    async def test_early_start_times_each_fan_tier_separately(self):
+        # Tiers: low to 1°, medium to 3°, high to 5°. A 4° gap runs 1° on
+        # high, 2° on medium and 1° on low: 10 + 40 + 25 = 75 minutes.
+        self.device._thermal_learner.restore({
+            "version": 1,
+            "rates": {
+                "heat:high": {"rate": 0.1, "samples": 20},
+                "heat:medium": {"rate": 0.05, "samples": 20},
+                "heat:low": {"rate": 0.04, "samples": 20},
+            },
+            "post_stop": {},
+        })
+        rate, confidence = self.device._approach_rate("heat", 4.0, None)
+        self.assertAlmostEqual(rate, 4.0 / 75.0)
+        self.assertEqual(confidence, 1.0)
+
+    async def test_thin_outdoor_bucket_does_not_hide_a_learned_rate(self):
+        self.device._thermal_learner.restore({
+            "version": 1,
+            "rates": {
+                "heat:low": {"rate": 0.04, "samples": 50},
+                "heat:low:outdoor_30": {"rate": 0.2, "samples": 2},
+            },
+            "post_stop": {},
+        })
+        learner = self.device._thermal_learner
+        self.assertEqual(learner.learned_rate("heat", "low", 35.0), (0.04, 1.0))
+        self.assertEqual(learner.learned_rate("heat", "low", None), (0.04, 1.0))
+        self.assertEqual(learner.learned_rate("cool", "low", 35.0), (None, 0.0))
+
+    async def test_early_start_without_learning_uses_the_fallback(self):
+        rate, _ = self.device._approach_rate("heat", 4.0, None)
+        self.assertAlmostEqual(rate, 2.0 / 60.0)
+        self.assertEqual(self.device._approach_rate("heat", 0.0, None), (None, 0.0))
+
     async def test_manual_change_in_setback_is_a_hold(self):
         await self.control()
         await self.device.async_set_temperature(target_temp_low=65, target_temp_high=77)

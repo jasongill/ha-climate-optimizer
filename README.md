@@ -4,6 +4,17 @@ A Home Assistant custom integration that wraps a "dumb" climate device (such as 
 
 Each virtual climate device pairs one room sensor with one downstream climate entity and runs its own control loop, so you can get tight room-level behavior out of equipment that would otherwise let temperature drift or idle its indoor fan 24/7.
 
+## v0.17.1 — early start on time
+
+- **Early start accounts for the fan tiers.** A run starts on the tier for the
+  whole gap and drops to lower, slower tiers as the room closes in. v0.17.0
+  timed the whole gap at the starting tier's rate, so a large setback could
+  finish late. Each tier's share of the gap is now timed at its own learned
+  rate.
+- **A thin outdoor-temperature bucket no longer hides a learned rate.** When
+  the bucket for the current outdoor temperature has only a few samples, the
+  fan's rate across all weather is used instead of the fallback rate.
+
 ## v0.17.0 — comfort schedules and quiet fan hours
 
 - **Comfort schedule.** Pick a Home Assistant Schedule helper under
@@ -327,10 +338,12 @@ targets in one block, add data to that block in the Schedule helper, for
 example `heat_target: 68` or `cool_target: 75`; Home Assistant exposes it
 only while the block is active.
 
-Before each comfort period starts, the normal targets come back early: the
-gap between the room and the target, divided by the room's learned rate for
-that mode, fan and outdoor temperature, plus 25% and 10 minutes. Until a rate
-has been learned with reasonable confidence, the fallback rate is used. Once
+Before each comfort period starts, the normal targets come back early by
+the time the room needs to close the gap, plus 25% and 10 minutes. A run
+starts on the fan tier for the whole gap and drops to lower tiers as it
+closes, so each tier's share of the gap is timed at the room's learned rate
+for that mode, fan and outdoor temperature. Where a rate has not been learned
+with reasonable confidence, the fallback rate is used for that share. Once
 an early start has begun it holds until the period starts. It runs on the
 normal fan tiers unless quiet fan hours are on at the same time.
 

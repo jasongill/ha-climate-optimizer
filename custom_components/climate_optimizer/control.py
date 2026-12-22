@@ -314,14 +314,24 @@ class ThermalLearner:
     ) -> tuple[float | None, float]:
         """Return the learned rate toward target (°F per minute) and confidence.
 
-        Prefers the outdoor-temperature bucket, then the fan mode in any
-        weather. A rate in the wrong direction counts as unknown.
+        Prefers a confident outdoor-temperature bucket, then whichever of it
+        and the fan mode in any weather is better known. A rate in the wrong
+        direction counts as unknown.
         """
-        estimate = None
+        contextual = None
         if outdoor_temperature is not None:
-            estimate = self._rates.get(self._key(mode, fan_mode, outdoor_temperature))
-        if estimate is None:
-            estimate = self._rates.get(self._key(mode, fan_mode))
+            contextual = self._rates.get(
+                self._key(mode, fan_mode, outdoor_temperature)
+            )
+        overall = self._rates.get(self._key(mode, fan_mode))
+        if contextual is not None and (
+            contextual.confidence >= PREDICTIVE_STOP_MIN_CONFIDENCE
+            or overall is None
+            or contextual.confidence >= overall.confidence
+        ):
+            estimate = contextual
+        else:
+            estimate = overall
         if estimate is None:
             return None, 0.0
         rate = estimate.rate * _mode_direction(mode)
@@ -1226,6 +1236,7 @@ class ComfortSchedule:
 
     def __init__(self, settings: ScheduleSettings | None = None) -> None:
         self._s = settings or ScheduleSettings()
+        self.settings = self._s
         self.hold: dict[str, Any] | None = None
         self.early_start_for: datetime | None = None
         self.planned_start: datetime | None = None

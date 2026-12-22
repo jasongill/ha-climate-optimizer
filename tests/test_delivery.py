@@ -82,7 +82,7 @@ for attr in (
 for name in (
     "BiasCompensator", "FanStallBoost", "StallSettings",
     "ComfortSchedule", "QuietFan", "QuietSettings", "ScheduleSettings",
-    "parse_event_time",
+    "parse_event_time", "EARLY_START_MIN_CONFIDENCE",
     "DefrostTracker",
     "EASE_OFF_OFFSET",
     "EaseOff",

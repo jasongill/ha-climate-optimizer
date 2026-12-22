@@ -131,6 +131,7 @@ from .control import (
     BiasCompensator,
     ComfortSchedule,
     DefrostTracker,
+    EARLY_START_MIN_CONFIDENCE,
     EaseOff,
     FanStallBoost,
     QuietFan,
@@ -1989,13 +1990,12 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
         if state is not None and schedule_state == "on":
             block_heat, block_cool = self._schedule_block_targets(state)
         rates = {}
-        for mode, gap in (
-            ("heat", self._heat_target - room if room is not None else 0.0),
-            ("cool", room - self._cool_target if room is not None else 0.0),
-        ):
-            # Early start runs on the normal tiers, never the quiet fan.
-            fan = self._pick_fan_mode(max(0.0, gap), self._tier_fan_modes())
-            rates[mode] = self._thermal_learner.learned_rate(mode, fan, outdoor)
+        if room is not None:
+            for mode, gap in (
+                ("heat", self._heat_target - room),
+                ("cool", room - self._cool_target),
+            ):
+                rates[mode] = self._approach_rate(mode, gap, outdoor)
         result = self._schedule.resolve(
             now,
             schedule_state=schedule_state,
@@ -2014,9 +2014,36 @@ class VirtualClimateDevice(ClimateEntity, RestoreEntity):
             self._recovery.reset("schedule changed targets")
         self._sched_heat, self._sched_cool = heat, cool
 
-    def _tier_fan_modes(self) -> list[str]:
-        """Fan modes the tiers name, in tier order (for rate lookups)."""
-        return list(dict.fromkeys(t["fan_mode"] for t in self._fan_tiers))
+    def _approach_rate(
+        self, mode: str, gap: float, outdoor: float | None
+    ) -> tuple[float | None, float]:
+        """Average rate (°F per minute) to close a gap on the normal fan tiers.
+
+        A run starts on the tier for the whole gap and drops to lower tiers as
+        it closes, so each tier's share of the gap is timed at that tier's
+        learned rate, or at the fallback rate where too little is learned.
+        Early start never runs on the quiet fan.
+        """
+        if gap <= 0:
+            return None, 0.0
+        fallback = self._schedule.settings.fallback_rate
+        minutes = 0.0
+        lower = 0.0
+        for tier in self._fan_tiers:
+            upper = min(gap, float(tier["max_error"]))
+            if upper > lower:
+                rate, confidence = self._thermal_learner.learned_rate(
+                    mode, tier["fan_mode"], outdoor
+                )
+                if rate is None or confidence < EARLY_START_MIN_CONFIDENCE:
+                    rate = fallback
+                minutes += (upper - lower) / rate
+                lower = upper
+            if lower >= gap:
+                break
+        if lower < gap:
+            minutes += (gap - lower) / fallback
+        return gap / minutes, 1.0
 
     def _quiet_on(self) -> bool:
         if not self._quiet_schedule:
